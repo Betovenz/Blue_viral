@@ -13,6 +13,7 @@ secrets.setSecretProtectorForTests({
 });
 const store = await import("../bridge/api-key-store.mjs");
 const generator = await import("../bridge/video-prompt-generator.mjs");
+const assistant = await import("../bridge/content-assistant.mjs");
 
 test.after(() => {
   secrets.setSecretProtectorForTests(null);
@@ -73,8 +74,55 @@ test("runner checkpoints and reuses one generated prompt per scene", () => {
   const execution = fs.readFileSync(new URL("../lib/data/execution.ts", import.meta.url), "utf8");
   assert.match(runner, /scene\.recovery\?\.generatedVideoPrompt/);
   assert.match(runner, /plan\.videoPromptMode !== "api-assisted"/);
+  assert.match(runner, /await applyApiStoryPlan\(context, plan\)/);
+  assert.match(runner, /generateStoryPlan/);
   assert.match(runner, /type:\s*"scene\.prompt\.generated"/);
   assert.match(runner, /prompt:\s*generatedVideoPrompt/);
   assert.doesNotMatch(runner, /mediaType:\s*"video",\s*prompt:\s*scene\.videoPrompt/);
   assert.match(execution, /generatedVideoPrompt:\s*safeText\(media\.generatedVideoPrompt, 8_000\)/);
+});
+
+test("content assistant derives exactly five TikTok hashtags from the video title", async () => {
+  const originalFetch = globalThis.fetch;
+  let requestBody;
+  globalThis.fetch = async (_url, init) => {
+    requestBody = JSON.parse(init.body);
+    return new Response(JSON.stringify({ output_text: JSON.stringify({
+      caption: "คืนสุดท้ายของพยาบาลเวรดึกที่ไม่มีใครลืม",
+      hashtags: ["พยาบาลเวรดึก", "คืนแห่งความทรงจำ", "เรื่องราวชีวิต", "ซึ้งกินใจ", "BlueViral"],
+    }) }), { status: 200 });
+  };
+  try {
+    const result = await assistant.generateTikTokCopy({ title: "คืนสุดท้ายของพยาบาลเวรดึก", career: "พยาบาล" });
+    assert.equal(result.hashtags.length, 5);
+    assert.equal(new Set(result.hashtags).size, 5);
+    assert.match(requestBody.input, /คืนสุดท้ายของพยาบาลเวรดึก/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("content assistant plans story format and every scene around the selected mood", async () => {
+  const originalFetch = globalThis.fetch;
+  let requestBody;
+  globalThis.fetch = async (_url, init) => {
+    requestBody = JSON.parse(init.body);
+    return new Response(JSON.stringify({ output_text: JSON.stringify({
+      storyFormat: "เรื่องเสียสละในคืนสุดท้ายที่เศร้าจนเกือบมีน้ำตา",
+      storySummary: "พยาบาลดูแลผู้ป่วยเป็นครั้งสุดท้ายก่อนต้องจากลา",
+      sceneStories: ["พยาบาลพบจดหมายลาบนโต๊ะเวร", "เธอส่งผู้ป่วยกลับบ้านและยิ้มทั้งน้ำตา"],
+      sceneDialogues: ["คืนนี้ฉันจะทำหน้าที่ให้ดีที่สุด", "บางคำลา เราจำไปตลอดชีวิต"],
+    }) }), { status: 200 });
+  };
+  try {
+    const result = await assistant.generateStoryPlan({
+      title: "เวรสุดท้าย", career: "พยาบาล", cinematicMood: "ซึ้งกินใจ", sceneCount: 2, durationSeconds: 10,
+    });
+    assert.equal(result.sceneStories.length, 2);
+    assert.equal(result.sceneDialogues.length, 2);
+    assert.match(result.storyFormat, /น้ำตา/);
+    assert.match(requestBody.input, /ซึ้งกินใจ/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

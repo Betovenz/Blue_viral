@@ -16,14 +16,19 @@ import http from "node:http";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import {
   readSchedules, getScheduleForDevice, setScheduleForDevice, deleteScheduleForDevice,
   getUsedMediaForDevice, getUsedMediaMap, readHistory,
 } from "./adb-post-store.mjs";
-import { startDeviceRun, requestDeviceStop, isDeviceRunning } from "./adb-automation/run-service.mjs";
+import { createRunCohort, startDeviceRun, requestDeviceStop, isDeviceRunning } from "./adb-automation/run-service.mjs";
 import { buildAutomationConfig } from "./adb-automation/config-map.mjs";
+import {
+  appiumPortCapacity, prewarmAppiumForDevices, reserveAppiumPorts, stopAllAppiumServers,
+} from "./adb-automation/appium-manager.mjs";
+import { closeAllUi2Drivers } from "./adb-automation/ui2.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -60,7 +65,8 @@ function readJsonBody(req) {
     let raw = "";
     req.on("data", (chunk) => {
       raw += chunk;
-      if (raw.length > 2_000_000) req.destroy(new Error("Request body too large"));
+      // Start All can carry independent settings/text pools for hundreds of devices.
+      if (raw.length > 16_000_000) req.destroy(new Error("Request body too large"));
     });
     req.on("end", () => {
       if (!raw.trim()) return resolve({});
@@ -124,6 +130,15 @@ async function checkDevice(serial) {
   return { reachable: true, model: stdout.trim() || null };
 }
 
+async function checkScrcpyAvailable() {
+  try {
+    await execFileAsync("scrcpy", ["--version"], { timeout: ADB_TIMEOUT_MS });
+    return { available: true };
+  } catch (error) {
+    return { available: false, error: error.code === "ENOENT" ? "scrcpy not found on PATH" : String(error.message || error) };
+  }
+}
+
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".mkv", ".m4v"]);
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
 const CONTENT_TYPE_BY_EXT = {
@@ -161,9 +176,33 @@ function getDeviceRunState(deviceId) {
   return { running: isDeviceRunning(deviceId), startedAt: deviceStartedAt.get(deviceId) || null };
 }
 
+function startAutomationRun(deviceId, input) {
+  if (isDeviceRunning(deviceId)) throw new Error("Device is already running");
+  const schedule = getScheduleForDevice(deviceId);
+  const cfg = buildAutomationConfig({
+    settings: input.settings || {},
+    captionPoolText: input.captionPoolText || "",
+    searchPoolText: input.searchPoolText || "",
+    commentPoolText: input.commentPoolText || "",
+    schedule,
+  });
+  const appBaseUrl = String(input.appBaseUrl || "").replace(/\/$/, "");
+  if (!appBaseUrl) throw new Error("appBaseUrl is required so the bridge can fetch Results");
+  pushDeviceLog(deviceId, `เริ่มงาน — Post:${cfg.postEnabled ? "เปิด" : "ปิด"} F1:${cfg.runF1 ? "เปิด" : "ปิด"} F2:${cfg.runF2 ? "เปิด" : "ปิด"}`);
+  pushDeviceLog(deviceId, `ตั้งค่า Warmup — F1:${cfg.f1WarmupMinutes} นาที (${cfg.f1MinWatchSeconds}-${cfg.f1MaxWatchSeconds} วิ/คลิป) F2:${cfg.flow2WarmupMinutes} นาที (${cfg.flow2MinWatchSeconds}-${cfg.flow2MaxWatchSeconds} วิ/คลิป)`);
+  const { startedAt } = startDeviceRun(deviceId, cfg, {
+    selectedMediaOrder: schedule?.selectedMediaOrder || [],
+    appBaseUrl,
+    cohort: input.cohort || null,
+    onLog: (message) => pushDeviceLog(deviceId, message),
+  });
+  deviceStartedAt.set(deviceId, startedAt);
+  return { deviceId, ...getDeviceRunState(deviceId) };
+}
+
 // Small per-device ring buffer so the page's Log panel can show live automation progress —
 // polled the same way the app's own Logs modal already polls (see app/logs-modal.tsx).
-const MAX_LOG_LINES = 300;
+const MAX_LOG_LINES = 500;
 const deviceLogs = new Map();
 function pushDeviceLog(deviceId, message) {
   const lines = deviceLogs.get(deviceId) || [];
@@ -225,6 +264,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/appium/ports") {
+      sendJson(res, 200, { ok: true, capacity: appiumPortCapacity() });
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/devices") {
       const adb = await checkAdbAvailable();
       if (!adb.available) {
@@ -248,6 +292,41 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, { ok: true, ...result });
       } catch (error) {
         sendJson(res, 200, { ok: false, reachable: false, error: String(error.message || error) });
+      }
+      return;
+    }
+
+    // Launches scrcpy (https://github.com/Genymobile/scrcpy) for live screen mirroring/control
+    // of one device — spawned detached so the bridge doesn't block waiting for the user to
+    // close scrcpy's own window, which can stay open indefinitely.
+    const scrcpyMatch = url.pathname.match(/^\/devices\/([^/]+)\/scrcpy$/);
+    if (req.method === "POST" && scrcpyMatch) {
+      const serial = decodeURIComponent(scrcpyMatch[1]);
+      if (!isValidSerial(serial)) {
+        sendJson(res, 400, { ok: false, error: "invalid serial" });
+        return;
+      }
+      const scrcpy = await checkScrcpyAvailable();
+      if (!scrcpy.available) {
+        sendJson(res, 200, { ok: false, error: "ไม่พบ scrcpy บนเครื่อง — ติดตั้งแล้วเพิ่มลง PATH ก่อน (https://github.com/Genymobile/scrcpy/releases)" });
+        return;
+      }
+      try {
+        // Routed through launch-scrcpy.vbs rather than spawning scrcpy directly — Node's
+        // windowsHide only suppresses the console of the direct child (scrcpy.exe itself), not
+        // the console scrcpy's own bundled adb.exe subprocess pops up (confirmed live: an extra
+        // black cmd window titled with the adb.exe path stayed open next to the real mirror
+        // window). WScript.Shell's Run(...,0,...) inside the .vbs hides the whole process
+        // tree's console allocation without affecting scrcpy's separate SDL mirror window.
+        const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "launch-scrcpy.vbs");
+        const child = spawn("wscript.exe", [scriptPath, serial], { detached: true, stdio: "ignore", windowsHide: true });
+        // Never awaited/joined — a late spawn failure would otherwise emit an unhandled 'error'
+        // and crash this bridge.
+        child.on("error", () => {});
+        child.unref();
+        sendJson(res, 200, { ok: true });
+      } catch (error) {
+        sendJson(res, 200, { ok: false, error: String(error.message || error) });
       }
       return;
     }
@@ -401,6 +480,61 @@ const server = http.createServer(async (req, res) => {
     // adb-automation/run-service.mjs); the frontend sends this device's current
     // settings/text-pools/selected-media in the body since this bridge process has no
     // access to the browser's localStorage where device-settings-store.ts keeps them.
+    if (req.method === "POST" && url.pathname === "/run-all") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const inputDevices = Array.isArray(body.devices) ? body.devices : [];
+      const capacity = appiumPortCapacity();
+      if (!inputDevices.length || inputDevices.length > capacity.maxDevices) {
+        sendJson(res, 400, { ok: false, error: `devices must contain between 1 and ${capacity.maxDevices} entries` });
+        return;
+      }
+      const unique = new Map();
+      for (const input of inputDevices) {
+        const deviceId = String(input?.deviceId || "").trim();
+        if (isValidSerial(deviceId) && !unique.has(deviceId)) unique.set(deviceId, input);
+      }
+      const liveDevices = new Set((await listDevices()).filter((device) => device.state === "device").map((device) => device.serial));
+      const eligibleIds = [...unique.keys()].filter((deviceId) => liveDevices.has(deviceId));
+      reserveAppiumPorts(eligibleIds);
+      const startableIds = eligibleIds.filter((deviceId) => !isDeviceRunning(deviceId));
+      const cohort = createRunCohort(startableIds);
+      // Boot all Appium pool processes in the background while device runs are registered.
+      // getUi2Driver() will join the same per-port promises, so this never spawns duplicates.
+      void prewarmAppiumForDevices(startableIds).catch((error) => {
+        console.error(`[adb-bridge] Appium batch prewarm failed: ${error?.message || error}`);
+      });
+      const results = [];
+      for (const [deviceId, input] of unique) {
+        if (!liveDevices.has(deviceId)) {
+          results.push({ deviceId, status: "failed", error: "Device is not online" });
+          continue;
+        }
+        if (isDeviceRunning(deviceId)) {
+          results.push({ deviceId, status: "already-running", ...getDeviceRunState(deviceId) });
+          continue;
+        }
+        try {
+          const state = startAutomationRun(deviceId, { ...input, appBaseUrl: body.appBaseUrl, cohort });
+          results.push({ ...state, status: "started" });
+        } catch (error) {
+          cohort.markSkipped(deviceId);
+          results.push({ deviceId, status: "failed", error: String(error?.message || error) });
+        }
+      }
+      sendJson(res, 200, {
+        ok: true,
+        results,
+        summary: {
+          requested: inputDevices.length,
+          unique: unique.size,
+          started: results.filter((result) => result.status === "started").length,
+          alreadyRunning: results.filter((result) => result.status === "already-running").length,
+          failed: results.filter((result) => result.status === "failed").length,
+        },
+      });
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/run") {
       const body = await readJsonBody(req).catch(() => ({}));
       const deviceId = String(body.deviceId || "").trim();
@@ -413,25 +547,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       try {
-        const schedule = getScheduleForDevice(deviceId);
-        const cfg = buildAutomationConfig({
-          settings: body.settings || {},
-          captionPoolText: body.captionPoolText || "",
-          searchPoolText: body.searchPoolText || "",
-          commentPoolText: body.commentPoolText || "",
-          schedule,
-        });
-        const appBaseUrl = String(body.appBaseUrl || "").replace(/\/$/, "");
-        if (!appBaseUrl) throw new Error("appBaseUrl is required so the bridge can fetch Results");
-        pushDeviceLog(deviceId, `เริ่มงาน — Post:${cfg.postEnabled ? "เปิด" : "ปิด"} F1:${cfg.runF1 ? "เปิด" : "ปิด"} F2:${cfg.runF2 ? "เปิด" : "ปิด"}`);
-        pushDeviceLog(deviceId, `ตั้งค่า Warmup — F1:${cfg.f1WarmupMinutes} นาที (${cfg.f1MinWatchSeconds}-${cfg.f1MaxWatchSeconds} วิ/คลิป) F2:${cfg.flow2WarmupMinutes} นาที (${cfg.flow2MinWatchSeconds}-${cfg.flow2MaxWatchSeconds} วิ/คลิป)`);
-        const { startedAt } = startDeviceRun(deviceId, cfg, {
-          selectedMediaOrder: schedule?.selectedMediaOrder || [],
-          appBaseUrl,
-          onLog: (message) => pushDeviceLog(deviceId, message),
-        });
-        deviceStartedAt.set(deviceId, startedAt);
-        sendJson(res, 200, { ok: true, deviceId, ...getDeviceRunState(deviceId) });
+        sendJson(res, 200, { ok: true, ...startAutomationRun(deviceId, body) });
       } catch (error) {
         sendJson(res, 400, { ok: false, error: String(error.message || error) });
       }
@@ -444,8 +560,12 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { ok: false, error: "invalid deviceId" });
         return;
       }
-      requestDeviceStop(deviceId);
-      pushDeviceLog(deviceId, "ได้รับคำสั่งหยุด — กำลังหยุดที่ขั้นตอนปัจจุบัน");
+      // A completed/failed run is already stopped. Do not create a stale stop token or append
+      // a misleading stop line merely because the page had not polled terminal state yet.
+      if (isDeviceRunning(deviceId)) {
+        requestDeviceStop(deviceId);
+        pushDeviceLog(deviceId, "ได้รับคำสั่งหยุด — กำลังหยุดที่ขั้นตอนปัจจุบัน");
+      }
       sendJson(res, 200, { ok: true, deviceId, ...getDeviceRunState(deviceId) });
       return;
     }
@@ -453,8 +573,10 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req).catch(() => ({}));
       const deviceIds = Array.isArray(body.deviceIds) ? body.deviceIds.filter(isValidSerial) : [];
       for (const deviceId of deviceIds) {
-        requestDeviceStop(deviceId);
-        pushDeviceLog(deviceId, "ได้รับคำสั่งหยุด — กำลังหยุดที่ขั้นตอนปัจจุบัน");
+        if (isDeviceRunning(deviceId)) {
+          requestDeviceStop(deviceId);
+          pushDeviceLog(deviceId, "ได้รับคำสั่งหยุด — กำลังหยุดที่ขั้นตอนปัจจุบัน");
+        }
       }
       sendJson(res, 200, { ok: true, deviceIds });
       return;
@@ -481,3 +603,15 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`[adb-bridge] listening on http://${HOST}:${PORT}`);
 });
+
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  server.close();
+  await closeAllUi2Drivers().catch(() => {});
+  stopAllAppiumServers();
+  process.exit(0);
+}
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);

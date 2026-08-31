@@ -1,4 +1,10 @@
-const DEFAULT_LICENSE_SERVER_URL = "http://127.0.0.1:3100";
+// The real License Server, so login works on ANY way the Bridge gets started - not only when
+// it inherits FLOWBLUE_LICENSE_SERVER_URL from scripts/start-app.ps1. The old default was
+// 127.0.0.1:3100, which is only correct on the server host itself, so any restart outside that
+// launcher silently pointed login at a machine that isn't running one and the login screen
+// said "เชื่อมต่อระบบหลังบ้านไม่ได้ (http://127.0.0.1:3100)".
+// Set FLOWBLUE_LICENSE_SERVER_URL to override (self-hosting, or running on the server itself).
+const DEFAULT_LICENSE_SERVER_URL = "http://103.91.190.195:3100";
 const REQUEST_TIMEOUT_MS = Number(process.env.FLOWBLUE_LICENSE_TIMEOUT_MS || 8000);
 
 function baseUrl() {

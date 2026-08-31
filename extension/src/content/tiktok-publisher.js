@@ -63,9 +63,30 @@
   }
 
   async function fetchMedia(mediaUrl) {
-    const response = await fetch(mediaUrl, { cache: "no-store", credentials: "omit" });
-    if (!response.ok) throw new Error(`โหลดวิดีโอจาก Local Bridge ไม่สำเร็จ (HTTP ${response.status})`);
-    const blob = await response.blob();
+    let blob = null;
+    try {
+      const response = await fetch(mediaUrl, { cache: "no-store", credentials: "omit" });
+      if (response.ok) blob = await response.blob();
+    } catch {
+      // A TikTok HTTPS page cannot reliably fetch a loopback HTTP asset because Chrome's
+      // Local/Private Network Access checks run in the page origin. Fall through to the
+      // Extension service worker, whose localhost host permission is the correct fetch scope.
+    }
+    if (!blob) {
+      const payload = await new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage({ type: "blueviral.fetchTikTokMedia", url: mediaUrl }, (result) => {
+          if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+          resolve(result);
+        });
+      });
+      if (!payload?.ok || typeof payload.base64 !== "string") {
+        throw new Error(payload?.error || "โหลดวิดีโอผ่าน Extension ไม่สำเร็จ");
+      }
+      const binary = atob(payload.base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+      blob = new Blob([bytes], { type: payload.contentType || "video/mp4" });
+    }
     if (!blob.size) throw new Error("ไฟล์วิดีโอว่างเปล่า");
     const pathName = new URL(mediaUrl).pathname;
     const extension = /\.(webm|mov|m4v)$/i.exec(pathName)?.[1]?.toLowerCase() || "mp4";

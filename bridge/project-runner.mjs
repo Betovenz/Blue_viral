@@ -4,7 +4,9 @@ import path from "node:path";
 import { assertStoryboardVideoCompatibility, isReferenceToVideoModel, resolveVideoConfig } from "../lib/pipeline/video-models.js";
 import { generateGrokMedia } from "./grok-engine.mjs";
 import { generateVideoPrompt } from "./video-prompt-generator.mjs";
+import { generateStoryPlan } from "./content-assistant.mjs";
 import { getCharacterLog } from "./character-log-store.mjs";
+import { promoteSceneVideoToFinal, recordFinalVideoLog } from "./final-video-log-store.mjs";
 import { injectVideoVoicePrompt } from "../lib/pipeline/character-voice.mjs";
 import { FLOW_IMAGE_MODEL } from "../lib/pipeline/flow-image-model.js";
 import { MAX_RETRIES_PER_STEP } from "../lib/pipeline/retry-policy.mjs";
@@ -286,6 +288,43 @@ async function sceneVideoPrompt(context, plan, scene, durationSeconds) {
   return generated.prompt;
 }
 
+async function applyApiStoryPlan(context, plan) {
+  if (plan.videoPromptMode !== "api-assisted") return;
+  context.currentStep = "story.plan.api";
+  const generated = await generateStoryPlan({
+    title: plan.title,
+    career: plan.career,
+    tone: plan.tone,
+    storyType: plan.storyType,
+    summary: plan.summary,
+    cinematicMood: plan.cinematicMood,
+    customMood: plan.customMood,
+    sceneCount: plan.sceneCount,
+    durationSeconds: plan.durationSeconds,
+  });
+  plan.storyType = generated.storyFormat;
+  plan.summary = generated.storySummary;
+  plan.sceneInputs = generated.sceneDialogues;
+  plan.scenes = plan.scenes.map((scene, index) => {
+    const sceneText = generated.sceneStories[index];
+    const dialogue = generated.sceneDialogues[index];
+    const storyDirection = [
+      `API STORY FORMAT: ${generated.storyFormat}`,
+      `API STORY SUMMARY: ${generated.storySummary}`,
+      `API SCENE ${index + 1}: ${sceneText}`,
+      `API THAI DIALOGUE: “${dialogue}”`,
+      `Honor the selected cinematic mood (${plan.cinematicMood || "ดราม่า"}) in composition, lighting, acting and pacing.`,
+    ].join("\n");
+    return {
+      ...scene,
+      sceneText,
+      imagePrompt: `${scene.imagePrompt}\n${storyDirection}`,
+      videoPrompt: `${scene.videoPrompt}\n${storyDirection}`,
+    };
+  });
+  console.log(`[project-runner] queueItemId=${context.queueItemId} API story plan provider=${generated.provider} model=${generated.model} mood=${plan.cinematicMood}`);
+}
+
 async function runGrokPlan(context, plan) {
   if (plan.runtime?.grokWorkflowVersion !== 1) throw new Error("Grok Image-to-Video workflow contract is unavailable");
   if (!Array.isArray(plan.scenes) || plan.scenes.length === 0) throw new Error("Runtime plan did not contain a Grok scene");
@@ -397,12 +436,22 @@ async function runGrokPlan(context, plan) {
   context.currentStep = "final.merge";
   await event(context, { type: "queue.finalizing", sceneCount: clips.length });
   const final = clips.length === 1
-    ? { ...clips[0], expectedDurationSeconds: actualClipDurations[0] }
+    ? { ...promoteSceneVideoToFinal(context.mediaDir, context.mediaBaseUrl, context.queueItemId, clips[0]), expectedDurationSeconds: actualClipDurations[0] }
     : await mergeSceneVideos(clips, context.queueItemId, context.mediaDir, context.mediaBaseUrl, {
         videoModel: "grok_imagine_10s",
         sceneDurationSeconds: 10,
       });
   const actualDuration = validateVideoFile(final.localFile, probedDuration, "Final Grok video");
+  recordFinalVideoLog(context.mediaDir, {
+    localFile: final.localFile,
+    queueItemId: context.queueItemId,
+    projectId: plan.projectId,
+    projectTitle: plan.title,
+    provider: "grok",
+    durationSeconds: actualDuration,
+    sceneCount: clips.length,
+    videoModel: "grok_imagine_10s",
+  });
   await event(context, {
     type: "queue.completed",
     sceneCount: clips.length,
@@ -436,6 +485,7 @@ async function run(context) {
     const { plan } = await appApi(context.appBaseUrl, "/api/queue/plan", { queueItemId: context.queueItemId }, context.signal);
     const characterLog = plan.characterId ? getCharacterLog(plan.characterId) : null;
     if (characterLog?.voice) plan.characterVoice = characterLog.voice;
+    await applyApiStoryPlan(context, plan);
     if (plan.provider === "grok") {
       await runGrokPlan(context, plan);
       context.state = "completed";
@@ -741,8 +791,7 @@ async function run(context) {
     if (!final) {
       if (clips.length === 1) {
         final = {
-          localUrl: clips[0].localUrl,
-          localFile: clips[0].localFile,
+          ...promoteSceneVideoToFinal(context.mediaDir, context.mediaBaseUrl, context.queueItemId, clips[0]),
           durationSeconds: actualClipDurations[0],
           expectedDurationSeconds: actualClipDurations[0],
         };
@@ -766,6 +815,16 @@ async function run(context) {
       }
     }
     const actualAggregateDuration = validateVideoFile(final.localFile, probedAggregateDuration, "Final merged video");
+    recordFinalVideoLog(context.mediaDir, {
+      localFile: final.localFile,
+      queueItemId: context.queueItemId,
+      projectId: plan.projectId,
+      projectTitle: plan.title,
+      provider: plan.provider,
+      durationSeconds: actualAggregateDuration,
+      sceneCount: clips.length,
+      videoModel: videoConfig.videoModel,
+    });
     await event(context, {
       type: "queue.completed", sceneCount: clips.length, durationSeconds: actualAggregateDuration,
       videoModel: videoConfig.videoModel,
@@ -850,7 +909,15 @@ function localFileForUrl(value, mediaDir) {
     const name = segments.pop() || "";
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) return "";
     const category = segments.pop();
-    return MEDIA_CATEGORIES.has(category) ? path.join(mediaDir, category, name) : path.join(mediaDir, name);
+    const candidate = MEDIA_CATEGORIES.has(category) ? path.join(mediaDir, category, name) : path.join(mediaDir, name);
+    if (fs.existsSync(candidate)) return candidate;
+    // Compatibility for scene URLs persisted before scene videos moved from
+    // final/ into storyboard/. New events always store the storyboard URL.
+    if (category === "final" && /-scene-\d+-.*\.(?:mp4|webm|mov|m4v)$/i.test(name)) {
+      const migrated = path.join(mediaDir, "storyboard", name);
+      if (fs.existsSync(migrated)) return migrated;
+    }
+    return candidate;
   } catch {
     return "";
   }

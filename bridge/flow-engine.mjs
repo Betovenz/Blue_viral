@@ -153,7 +153,9 @@ async function downloadMedia(mediaUrl, mediaType, jobId, mediaDir, mediaBaseUrl,
     ? assertMediaDuration(bytes, Number(expectedDurationSeconds), "Flow video")
     : null;
   const filename = `${String(jobId).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 100)}-${mediaType}-${Date.now()}${extension}`;
-  const category = mediaType === "video" ? "final" : String(jobId).includes("-character") ? "character" : "storyboard";
+  // Generated scene clips are Storyboard artifacts. Only a promoted
+  // single-scene output or a completed merge belongs in the Final folder.
+  const category = mediaType === "video" ? "storyboard" : String(jobId).includes("-character") ? "character" : "storyboard";
   const categoryDir = path.join(mediaDir, category);
   fs.mkdirSync(categoryDir, { recursive: true });
   const localFile = path.join(categoryDir, filename);

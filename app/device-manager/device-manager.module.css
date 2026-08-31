@@ -69,8 +69,11 @@
 .cardIcon {
   width: 40px; height: 40px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line-strong);
   display: flex; align-items: center; justify-content: center; color: var(--cyan); flex: 0 0 auto;
+  padding: 0; cursor: pointer; transition: border-color .15s ease, color .15s ease;
 }
 .cardIcon svg { width: 20px; height: 20px; }
+.cardIcon:hover:not(:disabled) { border-color: var(--cyan); color: var(--text); }
+.cardIcon:disabled { cursor: wait; opacity: .6; }
 
 .cardTitle {
   background: transparent; border: none; color: var(--text); font: inherit; font-weight: 700;

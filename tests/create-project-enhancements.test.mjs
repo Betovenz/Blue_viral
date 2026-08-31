@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { buildCentralPromptPreview, buildMoodStoryRequirements, normalizeCinematicMood, normalizeSceneCount, resizeSceneInputs } from "../lib/data/create-project-settings.mjs";
+import { CINEMATIC_MOODS, buildCentralPromptPreview, buildMoodStoryRequirements, normalizeCinematicMood, normalizeSceneCount, resizeSceneInputs } from "../lib/data/create-project-settings.mjs";
 import { flowAccountPresentation, normalizeFlowAccountStatus } from "../lib/client/flow-account-status.mjs";
 import { grokAccountPresentation, normalizeGrokAccountStatus } from "../lib/client/grok-account-status.mjs";
 import { VIDEO_MODEL_DURATIONS } from "../lib/pipeline/video-models.js";
@@ -40,10 +40,11 @@ test("mood selection replaces the editable central requirements text", () => {
   const drama = buildMoodStoryRequirements("ดราม่า");
   const uplifting = buildMoodStoryRequirements("สร้างแรงบันดาลใจ");
   const custom = buildMoodStoryRequirements("อื่นๆ", "สารคดีสงบนิ่งยามค่ำคืน");
-  assert.match(drama, /ความขัดแย้ง/);
+  assert.match(drama, /เกือบมีน้ำตา/);
   assert.match(uplifting, /สร้างพลังใจ/);
   assert.match(custom, /สารคดีสงบนิ่งยามค่ำคืน/);
   assert.notEqual(drama, uplifting);
+  assert.ok(!CINEMATIC_MOODS.includes("ระทึกขวัญ"));
 });
 
 test("Create Project UI supports defaults, custom mood, and valid blank scenes", async () => {
@@ -51,7 +52,8 @@ test("Create Project UI supports defaults, custom mood, and valid blank scenes",
   assert.match(source, /id="scene-count"/);
   assert.match(source, /ตั้งเป็นค่าเริ่มต้น/);
   assert.match(source, /\/api\/preferences\/create-project/);
-  assert.match(source, /window\.confirm\("การลดจำนวนฉากจะลบบทพูด/);
+  assert.match(source, /message: "การลดจำนวนฉากจะลบบทพูด/);
+  assert.match(source, /<ConfirmModal/);
   assert.match(source, /id="cinematic-mood"/);
   assert.match(source, /form\.cinematicMood === "อื่นๆ"/);
   assert.match(source, /buildMoodStoryRequirements/);
@@ -71,7 +73,7 @@ test("Create Project UI supports defaults, custom mood, and valid blank scenes",
   assert.match(source, /videoPromptMode: "local-template"/);
   assert.match(source, /ระบบ — ไม่ใช้ API/);
   assert.match(source, /API ช่วยคิด/);
-  assert.match(source, /ระบบสร้าง Prompt ตัวละคร, Storyboard และวิดีโอโดยไม่ใช้ API/);
+  assert.match(source, /API จะช่วยวางบท รูปแบบเนื้อเรื่อง Storyboard และ Prompt วิดีโอ/);
   assert.match(source, /ภาพตัวละครและ Storyboard ฟรีด้วย NARWHAL/);
   assert.match(source, /buildLockedCharacterDescription/);
   assert.match(source, /characterPromptPreview/);

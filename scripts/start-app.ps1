@@ -1,5 +1,17 @@
 ﻿$ErrorActionPreference = "Stop"
 
+# Login goes through the remote License Server (bridge/auth-store.mjs ->
+# license-server-client.mjs). Its client defaults to 127.0.0.1:3100, which is only correct if
+# that server runs on this same PC — it doesn't, so point it at the real host. Set either of
+# these in the environment before launching to override (e.g. FLOWBLUE_AUTH_MODE=local falls
+# back to the built-in offline account for a machine with no server access).
+if (-not $env:FLOWBLUE_AUTH_MODE) {
+  $env:FLOWBLUE_AUTH_MODE = "remote"
+}
+if (-not $env:FLOWBLUE_LICENSE_SERVER_URL) {
+  $env:FLOWBLUE_LICENSE_SERVER_URL = "http://103.91.190.195:3100"
+}
+
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
 $npmPath = (Get-Command npm.cmd -ErrorAction Stop).Source

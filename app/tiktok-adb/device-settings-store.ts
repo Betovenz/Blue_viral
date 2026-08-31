@@ -25,6 +25,7 @@ export type DeviceSettings = {
   f2MaxWatch: number;
   postEnabled: boolean;
   randomOn: boolean;
+  useDefaultHashtagPool: boolean;
   delayShort: number;
   delayMed: number;
   delayLong: number;
@@ -37,7 +38,7 @@ export type DeviceSettings = {
 export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = {
   f1Enabled: true, f1AddCount: 3, f1Repeat: 1, f1Cooldown: 20, f1WarmupFeed: "", f1MinWatch: 15, f1MaxWatch: 30,
   f2Enabled: true, f2WaitAfterF1: 3, f2AddCount: 3, f2Repeat: 1, f2Cooldown: 10, f2WarmupFeed: "", f2MinWatch: 15, f2MaxWatch: 30,
-  postEnabled: true, randomOn: false,
+  postEnabled: true, randomOn: false, useDefaultHashtagPool: true,
   delayShort: 800, delayMed: 1200, delayLong: 1500,
 };
 

@@ -1,11 +1,9 @@
-// One Appium server process per device (dynamic port slots), spawned from the machine's
-// globally-installed `appium` CLI (confirmed present: `appium@3.4.2` + the `uiautomator2`
-// driver, both already installed on this dev machine — see docs/ note in the plan this was
-// built from). Port of BKode_tiktok_ADB's services/appiumManager.js, simplified: no
-// Electron packaging concerns, no node_modules-vendored-appium fallback chain — this bridge
-// always runs as a plain dev-machine Node process, same assumption the rest of
-// bridge/adb-bridge.mjs already makes. Packaging Appium into the portable build is
-// explicitly out of scope for this pass.
+// Scalable Appium/ADB port manager.
+//
+// UiAutomator2 needs one unique systemPort and MJPEG port per Android device, but it does
+// not need one heavyweight Appium Node process per device. A small shared server pool can
+// host many parallel sessions as long as those device ports never collide. This layout
+// reserves 512 device slots by default (configurable) and repairs old/duplicate mappings.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -15,10 +13,20 @@ import { spawn } from "node:child_process";
 const HOST = "127.0.0.1";
 const BASE_PATH = "/";
 const BASE_APPIUM_PORT = 4723;
-const BASE_SYSTEM_PORT = 8200;
-const BASE_MJPEG_PORT = 7810;
+const BASE_SYSTEM_PORT = 30_000;
+const BASE_MJPEG_PORT = 31_000;
 const START_TIMEOUT_MS = 60_000;
 const APPIUM_COMMAND = process.env.BLUE_VIRAL_APPIUM_COMMAND || (process.platform === "win32" ? "appium.cmd" : "appium");
+
+function boundedInteger(value, fallback, min, max) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
+}
+
+// 30 workers gives a 60-device cohort two sessions per Appium process. This removes the
+// old eight-process queue without paying the RAM/process cost of one Node server per phone.
+const APPIUM_SERVER_POOL_SIZE = boundedInteger(process.env.BLUE_VIRAL_APPIUM_SERVER_POOL_SIZE, 30, 1, 64);
+const MAX_DEVICE_SLOTS = boundedInteger(process.env.BLUE_VIRAL_ADB_MAX_DEVICES, 512, 128, 1_000);
 
 const stateDir = path.resolve(process.env.BLUE_VIRAL_STATE_DIR
   || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Blue Viral"));
@@ -27,47 +35,97 @@ const portMapFile = path.join(stateDir, "adb-automation-appium-ports.json");
 function readPortMap() {
   try { return JSON.parse(fs.readFileSync(portMapFile, "utf8")); } catch { return {}; }
 }
+
 function writePortMap(map) {
   fs.mkdirSync(path.dirname(portMapFile), { recursive: true });
-  fs.writeFileSync(portMapFile, JSON.stringify(map, null, 2));
+  const temporary = `${portMapFile}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(map, null, 2));
+  fs.renameSync(temporary, portMapFile);
 }
 
-function makeSlot(slot, udid) {
+export function makeAppiumPortSlot(slot, udid, updatedAt = new Date().toISOString()) {
+  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_DEVICE_SLOTS) {
+    throw new Error(`ADB device capacity exceeded (${MAX_DEVICE_SLOTS} devices)`);
+  }
   return {
     udid,
     slot,
     host: HOST,
     path: BASE_PATH,
-    appiumPort: BASE_APPIUM_PORT + slot,
+    appiumPort: BASE_APPIUM_PORT + (slot % APPIUM_SERVER_POOL_SIZE),
     systemPort: BASE_SYSTEM_PORT + slot,
     mjpegPort: BASE_MJPEG_PORT + slot,
-    updatedAt: new Date().toISOString(),
+    updatedAt,
   };
 }
 
+function normalizePortMap(input) {
+  const source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const ordered = Object.entries(source)
+    .filter(([udid]) => typeof udid === "string" && udid.length > 0)
+    .sort((left, right) => {
+      const a = Number.isInteger(left[1]?.slot) ? left[1].slot : Number.MAX_SAFE_INTEGER;
+      const b = Number.isInteger(right[1]?.slot) ? right[1].slot : Number.MAX_SAFE_INTEGER;
+      return a - b || left[0].localeCompare(right[0]);
+    });
+  const normalized = {};
+  const used = new Set();
+  for (const [udid, previous] of ordered) {
+    let slot = Number(previous?.slot);
+    if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_DEVICE_SLOTS || used.has(slot)) {
+      slot = 0;
+      while (used.has(slot) && slot < MAX_DEVICE_SLOTS) slot += 1;
+    }
+    if (slot >= MAX_DEVICE_SLOTS) throw new Error(`ADB device capacity exceeded (${MAX_DEVICE_SLOTS} devices)`);
+    used.add(slot);
+    normalized[udid] = makeAppiumPortSlot(
+      slot,
+      udid,
+      typeof previous?.updatedAt === "string" ? previous.updatedAt : new Date().toISOString(),
+    );
+  }
+  return normalized;
+}
+
 function findAvailableSlot(udid) {
-  const map = readPortMap();
-  if (map[udid]) return map[udid];
+  const raw = readPortMap();
+  const map = normalizePortMap(raw);
+  if (map[udid]) {
+    if (JSON.stringify(raw) !== JSON.stringify(map)) writePortMap(map);
+    return map[udid];
+  }
   const usedSlots = new Set(Object.values(map).map((entry) => entry.slot));
   let slot = 0;
-  while (usedSlots.has(slot)) slot += 1;
-  const created = makeSlot(slot, udid);
+  while (usedSlots.has(slot) && slot < MAX_DEVICE_SLOTS) slot += 1;
+  if (slot >= MAX_DEVICE_SLOTS) throw new Error(`ADB device capacity exceeded (${MAX_DEVICE_SLOTS} devices)`);
+  const created = makeAppiumPortSlot(slot, udid);
   map[udid] = created;
   writePortMap(map);
   return created;
 }
 
-async function isPortOpen(host, port, pathname) {
+export function reserveAppiumPorts(udids = []) {
+  return [...new Set(udids.map((value) => String(value || "").trim()).filter(Boolean))]
+    .map((udid) => findAvailableSlot(udid));
+}
+
+async function isAppiumPortOpen(host, port, pathname) {
   try {
-    const res = await fetch(`http://${host}:${port}${pathname}status`.replace("//status", "/status"), { signal: AbortSignal.timeout(2_000) });
-    return res.ok;
+    const response = await fetch(`http://${host}:${port}${pathname}status`.replace("//status", "/status"), {
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (!response.ok) return false;
+    const payload = await response.json().catch(() => null);
+    return Boolean(payload?.value?.build?.version || payload?.build?.version);
   } catch {
     return false;
   }
 }
 
-const childByUdid = new Map();
-const startingByUdid = new Map();
+const childByPort = new Map();
+const startingByPort = new Map();
+const readyAtByPort = new Map();
+const SERVER_HEALTH_TTL_MS = 15_000;
 
 async function spawnAppiumServer(info) {
   const args = [
@@ -82,37 +140,73 @@ async function spawnAppiumServer(info) {
     shell: process.platform === "win32",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout?.on("data", () => {}); // swallow — surfaced via server status polling instead
+  child.stdout?.on("data", () => {});
   child.stderr?.on("data", (chunk) => {
-    const text = chunk.toString("utf8");
-    if (/error/i.test(text)) console.error(`[appium:${info.udid}] ${text.trim()}`);
+    const message = chunk.toString("utf8");
+    if (/error/i.test(message)) console.error(`[appium-pool:${info.appiumPort}] ${message.trim()}`);
   });
-  childByUdid.set(info.udid, child);
-  child.on("exit", () => { if (childByUdid.get(info.udid) === child) childByUdid.delete(info.udid); });
+  childByPort.set(info.appiumPort, child);
+  child.on("exit", () => {
+    if (childByPort.get(info.appiumPort) === child) childByPort.delete(info.appiumPort);
+    readyAtByPort.delete(info.appiumPort);
+  });
   const deadline = Date.now() + START_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    if (await isPortOpen(info.host, info.appiumPort, info.path)) return info;
-    if (child.exitCode !== null) throw new Error(`Appium server for ${info.udid} exited early (code ${child.exitCode})`);
+    if (await isAppiumPortOpen(info.host, info.appiumPort, info.path)) {
+      readyAtByPort.set(info.appiumPort, Date.now());
+      return;
+    }
+    if (child.exitCode !== null) throw new Error(`Appium pool server on port ${info.appiumPort} exited early (code ${child.exitCode})`);
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  throw new Error(`Appium server for ${info.udid} did not become ready within ${START_TIMEOUT_MS}ms`);
+  throw new Error(`Appium pool server on port ${info.appiumPort} did not become ready within ${START_TIMEOUT_MS}ms`);
+}
+
+async function ensureAppiumServer(info) {
+  if (Date.now() - (readyAtByPort.get(info.appiumPort) || 0) < SERVER_HEALTH_TTL_MS) return info;
+  if (await isAppiumPortOpen(info.host, info.appiumPort, info.path)) {
+    readyAtByPort.set(info.appiumPort, Date.now());
+    return info;
+  }
+  if (!startingByPort.has(info.appiumPort)) {
+    const startPromise = spawnAppiumServer(info).finally(() => startingByPort.delete(info.appiumPort));
+    startingByPort.set(info.appiumPort, startPromise);
+  }
+  await startingByPort.get(info.appiumPort);
+  readyAtByPort.set(info.appiumPort, Date.now());
+  return info;
 }
 
 export async function ensureAppiumForDevice(udid) {
-  const info = findAvailableSlot(udid);
-  if (await isPortOpen(info.host, info.appiumPort, info.path)) return info;
-  if (startingByUdid.has(udid)) return startingByUdid.get(udid);
-  const startPromise = spawnAppiumServer(info).finally(() => startingByUdid.delete(udid));
-  startingByUdid.set(udid, startPromise);
-  return startPromise;
+  return ensureAppiumServer(findAvailableSlot(udid));
 }
 
-export function stopAppiumForDevice(udid) {
-  const child = childByUdid.get(udid);
-  if (child && child.exitCode === null) child.kill();
-  childByUdid.delete(udid);
+// Start every Appium pool process needed by a batch once, in parallel. Device sessions are
+// still created with the controlled concurrency in ui2.mjs, but no device has to be the one
+// unlucky request that waits for its shared server process to boot.
+export async function prewarmAppiumForDevices(udids = []) {
+  const byPort = new Map(reserveAppiumPorts(udids).map((info) => [info.appiumPort, info]));
+  await Promise.all([...byPort.values()].map((info) => ensureAppiumServer(info)));
+  return [...byPort.values()];
 }
+
+// A server is shared by many devices, so ending one device must not kill its pool server.
+export function stopAppiumForDevice() {}
 
 export function stopAllAppiumServers() {
-  for (const udid of [...childByUdid.keys()]) stopAppiumForDevice(udid);
+  for (const child of childByPort.values()) {
+    if (child && child.exitCode === null) child.kill();
+  }
+  childByPort.clear();
+  readyAtByPort.clear();
+}
+
+export function appiumPortCapacity() {
+  return {
+    maxDevices: MAX_DEVICE_SLOTS,
+    serverPoolSize: APPIUM_SERVER_POOL_SIZE,
+    appiumPorts: Array.from({ length: APPIUM_SERVER_POOL_SIZE }, (_, index) => BASE_APPIUM_PORT + index),
+    systemPortRange: [BASE_SYSTEM_PORT, BASE_SYSTEM_PORT + MAX_DEVICE_SLOTS - 1],
+    mjpegPortRange: [BASE_MJPEG_PORT, BASE_MJPEG_PORT + MAX_DEVICE_SLOTS - 1],
+  };
 }

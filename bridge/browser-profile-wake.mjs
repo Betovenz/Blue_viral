@@ -230,6 +230,26 @@ export function createBrowserProfileWakeManager({
     return rememberBinding(installId, selected);
   }
 
+  // The Extension mints a brand new installId whenever its own storage is reset - re-adding
+  // the unpacked extension, a "Remove"+"Load unpacked", a wiped profile - so an account saved
+  // against one installId can be permanently unreachable even though its Chrome profile is
+  // open and the Extension inside it is connected and healthy. What actually persists is the
+  // BROWSER PROFILE (userDataDir + profileDirectory), so resolve a retired installId to
+  // whichever compatible Extension is live in that same profile instead of waiting out the
+  // reconnect timeout for an id that will never come back.
+  function liveInstallId(installId = "") {
+    const wanted = clean(installId, 128);
+    if (!wanted) return "";
+    const records = knownProfiles?.() || [];
+    const self = records.find((row) => row.installId === wanted) || null;
+    if (self?.connected) return wanted;
+    const home = mappedProfile(self, profiles());
+    if (!home) return wanted;
+    const live = records.find((row) =>
+      row.installId !== wanted && row.connected && row.compatible !== false && mappedProfile(row, [home]));
+    return live ? clean(live.installId, 128) : wanted;
+  }
+
   function reconcileKnownBindings() {
     const discovered = profiles();
     const records = (knownProfiles?.() || []).filter((row) => row.compatible);
@@ -270,13 +290,16 @@ export function createBrowserProfileWakeManager({
       let lastError = null;
       for (const profile of candidates) {
         const token = crypto.randomUUID();
-        const target = wakeUrl(action, data, token, installId);
+        // Wait for whatever Extension actually lives in this browser profile now, not for a
+        // retired installId - see liveInstallId() above.
+        const expectedInstallId = liveInstallId(installId);
+        const target = wakeUrl(action, data, token, expectedInstallId);
         try {
           log("info", "extension.wake", "Opening saved browser profile for Extension command", {
             action, mode: target.policy.mode, profile: profile.profileDirectory,
           });
           launch(profile, target.url);
-          const selected = await waitForExtension(installId, {
+          const selected = await waitForExtension(expectedInstallId, {
             timeoutMs: perCandidateTimeoutMs,
             signal: options.signal,
           });
@@ -305,5 +328,5 @@ export function createBrowserProfileWakeManager({
     inFlight.set(key, task);
     return task;
   }
-  return { wake, rememberConnected, reconcileKnownBindings };
+  return { wake, rememberConnected, reconcileKnownBindings, liveInstallId };
 }

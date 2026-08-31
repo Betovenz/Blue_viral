@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { GROK_ENABLED } from "@/lib/client/feature-flags";
 import { AppShell, GoogleGIcon, GrokLogo } from "../ui";
 import { ConfirmDeleteModal, ConfirmModal, ModalFrame } from "../shared-modals";
 import { Check, ChevronDown, Copy, Eye, GripVertical, Info, Minus, Pencil, Plus, RefreshCw, Save, Send, Trash2, UserRound, Video, X } from "lucide-react";
@@ -117,6 +118,7 @@ export default function CreateProjectClient() {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [promptPreviewIndex, setPromptPreviewIndex] = useState<number | null>(null);
   const [promptApiReady, setPromptApiReady] = useState(false);
+  const apiDefaultAppliedRef = useRef(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const flowStatus = useFlowAccountStatus();
@@ -204,6 +206,18 @@ export default function CreateProjectClient() {
     });
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    if (!promptApiReady || !persistNewDefaults || apiDefaultAppliedRef.current) return;
+    if (new URLSearchParams(window.location.search).get("id")) return;
+    // A configured Prompt API should be useful without another hidden setup step. New
+    // projects therefore start in API-assisted mode; the user can still switch back.
+    const timer = window.setTimeout(() => {
+      apiDefaultAppliedRef.current = true;
+      setForm((current) => ({ ...current, videoPromptMode: "api-assisted" }));
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [persistNewDefaults, promptApiReady]);
 
   useEffect(() => {
     if (!persistNewDefaults) return;
@@ -536,7 +550,7 @@ export default function CreateProjectClient() {
               <button type="button" className={form.videoPromptMode === "local-template" ? "on" : ""} onClick={() => update("videoPromptMode", "local-template")}>ระบบ — ไม่ใช้ API</button>
               <button type="button" className={form.videoPromptMode === "api-assisted" ? "on" : ""} disabled={!promptApiReady} title={promptApiReady ? "" : "ยังไม่ได้ตั้งค่า API Key ในหน้า Setting API"} onClick={() => update("videoPromptMode", "api-assisted")}>API ช่วยคิด</button>
             </div>
-            <small className="cp-hint">ค่าเริ่มต้น: ระบบสร้าง Prompt ตัวละคร, Storyboard และวิดีโอโดยไม่ใช้ API{form.videoPromptMode === "api-assisted" ? " — API จะช่วยปรับเฉพาะ Prompt วิดีโอ" : ""}</small>
+            <small className="cp-hint">ค่าเริ่มต้น: ระบบสร้าง Prompt โดยไม่ใช้ API{form.videoPromptMode === "api-assisted" ? " — API จะช่วยวางบท รูปแบบเนื้อเรื่อง Storyboard และ Prompt วิดีโอให้ตรงกับอารมณ์ภาพยนตร์" : ""}</small>
             {!promptApiReady && <small className="cp-hint">ตั้งค่า OpenAI, OpenRouter หรือ Gemini API Key ที่หน้า Setting API ก่อน จึงจะเลือกโหมด API ช่วยคิดได้</small>}
           </div>
 
@@ -613,14 +627,14 @@ export default function CreateProjectClient() {
             <label>ระบบหลักสำหรับสร้างวิดีโอ</label>
             <div className="cp-provider-seg">
               <button type="button" className={form.provider === "google-flow" ? "on" : ""} onClick={() => update("provider", "google-flow")}><GoogleGIcon />Google Flow</button>
-              <button type="button" className={form.provider === "grok" ? "on" : ""} disabled title="Grok ปิดใช้งานชั่วคราว" onClick={() => update("provider", "grok")}><GrokLogo />Grok <small>(ปิดชั่วคราว)</small></button>
+              {GROK_ENABLED && <button type="button" className={form.provider === "grok" ? "on" : ""} onClick={() => update("provider", "grok")}><GrokLogo />Grok</button>}
             </div>
           </div>
-          {form.provider === "grok" && <div className="cp-field cp-grok-image-provider">
+          {GROK_ENABLED && form.provider === "grok" && <div className="cp-field cp-grok-image-provider">
             <label htmlFor="grok-image-provider">แหล่งสร้างภาพเริ่มต้น</label>
             <select id="grok-image-provider" value={form.grokImageProvider} onChange={(event) => update("grokImageProvider", event.target.value as GrokImageProvider)}>
               <option value="google-flow">Google Flow — ฟรี</option>
-              <option value="grok" disabled>Grok (ปิดชั่วคราว)</option>
+              <option value="grok">Grok</option>
             </select>
             <small className="cp-hint">Google Flow สร้างภาพฟรีด้วยโมเดล NARWHAL</small>
           </div>}
@@ -748,7 +762,7 @@ export default function CreateProjectClient() {
           <strong>Prompt สร้างวิดีโอ</strong>
           <p>{scenePromptPreviews[promptPreviewIndex].videoPrompt}</p>
         </div>
-        {form.videoPromptMode === "api-assisted" && <small className="cp-hint">โหมด API ช่วยคิด: ระบบจะปรับ Prompt วิดีโอเพิ่มเติมผ่าน API ก่อนส่งจริง ข้อความนี้คือฐานเริ่มต้นจากระบบ</small>}
+        {form.videoPromptMode === "api-assisted" && <small className="cp-hint">โหมด API ช่วยคิด: ก่อนเจนจริง ระบบจะวางรูปแบบเรื่อง บทแต่ละฉาก Storyboard และ Prompt วิดีโอใหม่ให้ตรงกับอารมณ์ภาพยนตร์ ข้อความนี้คือฐานเริ่มต้นจากระบบ</small>}
       </div>}
     </ModalFrame>
   </div></AppShell>;

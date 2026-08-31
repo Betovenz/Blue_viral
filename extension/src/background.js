@@ -610,7 +610,119 @@ function readTikTokAccountInPage() {
       avatar: String(image?.currentSrc || image?.src || "").trim(),
     });
   }
-  return candidates.find((account) => account?.uniqueId) || null;
+  // Prefer the RICHEST candidate, not merely the first one carrying a handle. The SSR blob holds
+  // several user objects and the leanest (often app-context) has only a uniqueId - taking it
+  // meant the card showed a bare @handle with no avatar and no channel name while a fuller
+  // object sat right behind it in the same payload.
+  function score(account) {
+    if (!account?.uniqueId) return -1;
+    return (account.nickname && account.nickname !== account.uniqueId ? 3 : 0)
+      + (account.avatar ? 4 : 0);
+  }
+  return candidates
+    .filter((account) => account?.uniqueId)
+    .sort((left, right) => score(right) - score(left))[0] || null;
+}
+
+// Reads the signed-in account off the page, reloading once and polling if the first read
+// comes back empty.
+//
+// Why the retry is needed: TikTok mints the session via XHR without a full page load, so a tab
+// that was open before sign-in still holds the SSR JSON and SIGI_STATE of the LOGGED-OUT
+// render — no uniqueId anywhere — and the profile nav may not have re-rendered either. A
+// single read then returns nothing while providerStatus already says "signed_in", and the
+// account falls back to the generic Chrome-profile label ("Chrome 04a2") with no handle and no
+// avatar. Reloading the tab once makes it re-fetch SSR *with* the session cookie; polling
+// covers the window where the reload is still in flight and the tab isn't injectable yet.
+const TIKTOK_ACCOUNT_RELOAD_WAIT_MS = 12_000;
+const TIKTOK_ACCOUNT_READ_DEADLINE_MS = 12_000;
+const TIKTOK_ACCOUNT_READ_POLL_MS = 700;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readTikTokAccountOnce(tabId) {
+  try {
+    const result = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: readTikTokAccountInPage,
+    });
+    return result?.[0]?.result || null;
+  } catch {
+    // Tab still navigating / not injectable yet — the caller retries.
+    return null;
+  }
+}
+
+// Resolves once the tab reports "complete" for a load that STARTED after this call - a plain
+// waitForTabComplete would return instantly on the reload we just requested, because the tab is
+// still "complete" from the previous page until the reload actually begins. Never rejects: on
+// timeout it resolves anyway and the caller's poll takes over.
+function waitForTabReloadComplete(tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    let sawLoading = false;
+    let settled = false;
+    function finish() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    }
+    function onUpdated(updatedTabId, changeInfo) {
+      if (updatedTabId !== tabId) return;
+      if (changeInfo.status === "loading") sawLoading = true;
+      else if (changeInfo.status === "complete" && sawLoading) finish();
+    }
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
+async function readTikTokAccountWithRetry(tabId) {
+  const first = await readTikTokAccountOnce(tabId);
+  if (first?.uniqueId) return first;
+
+  // Reload so the tab re-fetches SSR *with* the session cookie, then WAIT FOR THAT RELOAD.
+  //
+  // Sleeping a fixed 700ms and polling a fixed number of times (what the reference
+  // implementation does) just reads whatever happens to be on screen at those instants. On a
+  // cold profile - right after the Extension is reloaded, or on a tab this scan opened itself -
+  // the SSR fetch is often still in flight for longer than that whole budget, so every attempt
+  // lands on the logged-out render and the scan reports "unidentified" for an account that is
+  // signed in and reads back fine moments later. There a miss is cosmetic (generic label, rename
+  // by hand); here it blocks posting, so wait for the reload to actually land, then poll to a
+  // deadline instead of a fixed attempt count.
+  try {
+    await chrome.tabs.reload(tabId);
+    await waitForTabReloadComplete(tabId, TIKTOK_ACCOUNT_RELOAD_WAIT_MS);
+  } catch {
+    // Tab gone or not reloadable - the poll below still tries the live page.
+  }
+  const deadline = Date.now() + TIKTOK_ACCOUNT_READ_DEADLINE_MS;
+  for (;;) {
+    const account = await readTikTokAccountOnce(tabId);
+    if (account?.uniqueId) return account;
+    if (Date.now() >= deadline) break;
+    await delay(TIKTOK_ACCOUNT_READ_POLL_MS);
+  }
+  // Identity still unknown; the caller keeps returning install/profile info so the UI can at
+  // least show the connected profile.
+  return first;
+}
+
+// The account identity (uniqueId / nickname / avatar) only exists on the main tiktok.com
+// render - its SSR blob, SIGI_STATE and profile nav. TikTok Studio (/tiktokstudio/*) serves a
+// different app with none of those, so a Studio tab always reads back empty. The provider's
+// tab pattern matches every *.tiktok.com tab and the scan takes the most recently accessed
+// one, which right after a post is exactly the Studio upload tab - the account then came back
+// with no handle and no avatar, and readTikTokAccountWithRetry additionally RELOADED that
+// upload tab trying to fix it.
+function isTikTokAccountReadableUrl(url) {
+  return /^https:\/\/(?:www\.)?tiktok\.com\//i.test(String(url || ""))
+    && !/^https:\/\/[^/]*tiktok\.com\/tiktokstudio\//i.test(String(url || ""));
 }
 
 async function scanTikTokProfile(data = {}) {
@@ -618,9 +730,10 @@ async function scanTikTokProfile(data = {}) {
   let tabs = (await queryProviderTabs(PROVIDER.TIKTOK))
     .filter((tab) => Number.isInteger(tab.id))
     .sort((left, right) => Number(right.lastAccessed || 0) - Number(left.lastAccessed || 0));
-  let tab = tabs[0] || null;
+  let tab = tabs.find((row) => isTikTokAccountReadableUrl(row.url)) || null;
   let createdTabId = null;
   if (!tab && interactive) {
+    // Never hijack a Studio/upload tab for this - open our own readable one and close it after.
     tab = await chrome.tabs.create({ url: "https://www.tiktok.com/", active: true });
     if (Number.isInteger(tab?.id)) {
       createdTabId = tab.id;
@@ -631,16 +744,7 @@ async function scanTikTokProfile(data = {}) {
   const profile = await extensionProfile();
   let account = null;
   if (Number.isInteger(tab?.id) && status.loginState === "signed_in") {
-    try {
-      const result = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        world: "MAIN",
-        func: readTikTokAccountInPage,
-      });
-      account = result?.[0]?.result || null;
-    } catch {
-      // The install/profile identity is still returned so the UI can surface the connected profile.
-    }
+    account = await readTikTokAccountWithRetry(tab.id);
   }
   const response = {
     installId: profile.installId,
@@ -676,7 +780,11 @@ async function publishTikTokWeb(data = {}) {
     throw new Error("TikTok is not signed in on this Chrome profile");
   }
   const mediaUrl = String(data.mediaUrl || "");
-  if (!/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/media\/[A-Za-z0-9_.%-]+$/i.test(mediaUrl)) {
+  // Mirrors exactly what the Bridge itself serves under /media/ (its own route allows the
+  // character/ storyboard/ final/ subfolders). This pattern used to forbid any "/" after
+  // /media/, so every Final - which the Bridge serves from /media/final/... - was rejected
+  // here, and only files uploaded straight into the media root could ever be posted.
+  if (!/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/media\/(?:(?:character|storyboard|final)\/)?[A-Za-z0-9][A-Za-z0-9_.%-]*$/i.test(mediaUrl)) {
     throw new Error("TikTok media URL is not an approved local Bridge asset");
   }
   const finalize = String(data.finalize || "prepare");
@@ -993,6 +1101,32 @@ async function autoCaptureSignedInProviders() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "blueviral.fetchTikTokMedia") {
+    (async () => {
+      if (typeof message.url !== "string"
+        || !/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/media\/(?:(?:character|storyboard|final)\/)?[A-Za-z0-9][A-Za-z0-9_.%-]*$/i.test(message.url)) {
+        throw new Error("only local Blue Viral media can be posted");
+      }
+      const response = await fetch(message.url, { credentials: "omit", cache: "no-store" });
+      if (!response.ok) throw new Error(`TikTok media HTTP ${response.status}`);
+      const buffer = await response.arrayBuffer();
+      if (!buffer.byteLength) throw new Error("TikTok media is empty");
+      if (buffer.byteLength > 64 * 1024 * 1024) throw new Error("TikTok media is larger than the 64 MB browser relay limit");
+      const bytes = new Uint8Array(buffer);
+      let binary = "";
+      const chunkSize = 0x8000;
+      for (let index = 0; index < bytes.length; index += chunkSize) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunkSize));
+      }
+      return {
+        ok: true,
+        base64: btoa(binary),
+        contentType: response.headers.get("content-type") || "video/mp4",
+      };
+    })().then(sendResponse).catch((error) => sendResponse({ ok: false, error: error instanceof Error ? error.message : "TikTok media fetch failed" }));
+    return true;
+  }
+
   if (message?.type === "blueviral.fetchAsset") {
     (async () => {
       if (typeof message.url !== "string" || !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(message.url)) {

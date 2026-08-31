@@ -9,23 +9,24 @@ import { ui2Find } from "../ui2.mjs";
 import { dumpXml, extractNodes } from "../ui-xml.mjs";
 import { TIKTOK_PKG } from "../constants.mjs";
 
-// Class + text/content-desc lead every chain (stable across devices — confirmed live that
-// resource IDs for the same visual button can differ between screens, e.g. search icon was
-// "jro" on one screen and "jz0" on another). resourceId + tapRatio are kept as the very last
-// resort only, in case TikTok ever ships a build where the text/desc themselves change.
+// Every chain identifies its target ONLY by the app's own text / content-desc + class.
+// Deliberately no coordinates and no obfuscated resource ids:
+//   - coordinates don't survive different screen sizes, and a "tapRatio" step always reports
+//     success no matter what it actually hit, so a missed element became a random tap on
+//     whatever sat at that spot (this is what pressed Share) AND hid the failure from the log;
+//   - obfuscated ids (jro/ugv/dlx/euj...) are per-build and differ between devices — the same
+//     search icon was "jro" on one screen and "jz0" on another.
+// When a target genuinely isn't on screen the chain now returns false and the step reports a
+// real failure instead of tapping something arbitrary.
 const SETUP_OPEN_SEARCH_ACTION = {
   type: "firstSuccess",
   actions: [
     { type: "ui2TapAny", selectors: [
       { description: "ค้นหา", className: "android.widget.ImageView", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/jro`, clickable: true, enabled: true },
     ] },
     { type: "xmlTapAny", selectors: [
       { description: "ค้นหา", className: "android.widget.ImageView", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/jro`, clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.86, y: 0.058 },
-    { type: "tapRatio", x: 0.9222, y: 0.0788 },
   ],
 };
 
@@ -34,13 +35,10 @@ const SETUP_OPEN_MORE_ACTION = {
   actions: [
     { type: "ui2TapAny", selectors: [
       { description: "เพิ่มเติม", className: "android.widget.ImageView", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/ugv`, clickable: true, enabled: true },
     ] },
     { type: "xmlTapAny", selectors: [
       { description: "เพิ่มเติม", className: "android.widget.ImageView", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/ugv`, clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.9222, y: 0.075 },
   ],
 };
 
@@ -49,13 +47,10 @@ const SETUP_OPEN_FILTER_ACTION = {
   actions: [
     { type: "ui2TapAny", selectors: [
       { descContains: "ฟิลเตอร์", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/dlx`, clickable: true, enabled: true },
     ] },
     { type: "xmlTapAny", selectors: [
       { descContains: "ฟิลเตอร์", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/dlx`, clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.5, y: 0.7756 },
   ],
 };
 
@@ -64,13 +59,10 @@ const SETUP_CHOOSE_THIS_WEEK_ACTION = {
   actions: [
     { type: "ui2TapAny", selectors: [
       { text: "สัปดาห์นี้", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/euj`, clickable: true, enabled: true },
     ] },
     { type: "xmlTapAny", selectors: [
       { text: "สัปดาห์นี้", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/euj`, clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.8083, y: 0.8581 },
   ],
 };
 
@@ -85,7 +77,6 @@ const SETUP_APPLY_FILTER_ACTION = {
       { text: "นำไปใช้", className: "android.widget.Button", clickable: true, enabled: true },
       { description: "นำไปใช้", className: "android.widget.Button", clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.8764, y: 0.4275 },
   ],
 };
 
@@ -172,8 +163,15 @@ async function pasteSearchKeyword(deviceId, keyword) {
       return true;
     } catch { /* fall through to UnicodeIME */ }
   }
-  await inputTextByAppiumUnicodeIme(deviceId, keyword, { restoreIme: true });
-  return true;
+  // Previously unconditionally returned true here even when this throws — the caller's
+  // "skip Enter if the paste failed" guard could then never actually trigger, since this
+  // function was never reporting real failure back to it.
+  try {
+    await inputTextByAppiumUnicodeIme(deviceId, keyword, { restoreIme: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function doSetup(deviceId, cfg = {}, { log = () => {} } = {}) {
@@ -186,7 +184,7 @@ export async function doSetup(deviceId, cfg = {}, { log = () => {} } = {}) {
   if (isStopRequested(deviceId)) return false;
 
   log("F1 Setup: วางคำค้นหา");
-  if (!(await pasteSearchKeyword(deviceId, keyword))) return false;
+  if (!(await pasteSearchKeyword(deviceId, keyword))) { log("F1 Setup: วางคำค้นหาไม่สำเร็จ — ข้าม Enter"); return false; }
 
   log("F1 Setup: กด Enter");
   await enter(deviceId);

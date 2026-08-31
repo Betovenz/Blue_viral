@@ -5,22 +5,19 @@
 import { escape } from "../device-gestures.mjs";
 import { sleep, isStopRequested } from "../adb-exec.mjs";
 import { runMappedAction } from "../action-runner.mjs";
-import { TIKTOK_PKG } from "../constants.mjs";
 
-// Class + text lead; resourceId + tapRatio (the reference's own values) are kept as the very
-// last resort only.
+// Identified by the app's own Thai label only — no fixed coordinate (screens differ in size,
+// and a tapRatio step reports success whatever it hits) and no obfuscated per-build id (st6).
 const TAP_POST_ACTION = {
   type: "firstSuccess",
   actions: [
     { type: "ui2TapAny", selectors: [
       { text: "โพสต์", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/st6`, clickable: true, enabled: true },
     ] },
     { type: "xmlTapAny", selectors: [
       { text: "โพสต์", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/st6`, clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.7389, y: 0.8963 },
+    { type: "xmlTapAncestorOfAny", selectors: [{ text: "โพสต์", enabled: true }] },
   ],
 };
 

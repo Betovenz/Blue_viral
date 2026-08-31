@@ -6,30 +6,33 @@ import { sleep } from "../adb-exec.mjs";
 import { dumpXml, extractNodes, xmlWaitAny } from "../ui-xml.mjs";
 import { tap } from "../device-gestures.mjs";
 import { runMappedAction } from "../action-runner.mjs";
+import { dismissTikTokPopupIfPresent } from "../tiktok-popup.mjs";
 import { TIKTOK_PKG } from "../constants.mjs";
 
-// Class + text/content-desc lead every chain; resourceId + tapRatio (the reference's own
-// values) are kept as the very last resort only.
+// Targets are identified by the app's own Thai content-desc / text, verified present on a
+// live screen dump. No fixed coordinates (device screens differ in size, and a "tapRatio"
+// step reports success whatever it actually hit, so a miss became a random tap that also hid
+// the failure) and no obfuscated per-build resource ids (o70/pje differ between devices).
 const TAP_CREATE_ACTION = {
   type: "firstSuccess",
   actions: [
     { type: "ui2TapAny", selectors: [
       { description: "สร้าง", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/o70`, clickable: true, enabled: true },
     ] },
     { type: "xmlTapAny", selectors: [
       { description: "สร้าง", className: "android.widget.Button", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/o70`, clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.5, y: 0.9106 },
   ],
 };
-// Confirmed live via a screen scan: the Upload button on this screen (the record/create
-// scene) carries NEITHER text nor content-desc at all — it's an icon-only FrameLayout
-// (id/upload_hot_area, bounds [0,1400][160,1520] on this device). The descContains guess
-// below deliberately stays first (harmless — it just won't match) in case a future TikTok
-// build adds a label; resourceId is the only signal that actually exists today, so it's not
-// truly a last resort here despite the usual ordering — it's load-bearing.
+// The Upload button is the one control in this flow with no language-level identity at all:
+// re-confirmed on a live dump that it carries NEITHER text NOR content-desc (icon-only
+// FrameLayout). So the two signals below are the only ones available, in order of stability:
+//   1. resource-id "upload_hot_area" — unlike the obfuscated per-build ids removed elsewhere
+//      (o70/pje/st6/h00), this is a real semantic name, which is far more likely to survive
+//      across builds and brands;
+//   2. findUploadButtonByPosition() below — measured against the live screen's OWN bounds
+//      rather than a recorded coordinate, so it adapts to any screen size.
+// The descContains guess stays first and costs nothing in case a future build adds a label.
 const TAP_UPLOAD_ACTION = {
   type: "firstSuccess",
   actions: [
@@ -41,15 +44,14 @@ const TAP_UPLOAD_ACTION = {
       { className: "android.widget.FrameLayout", descContains: "อัปโหลด", clickable: true, enabled: true },
       { resourceId: `${TIKTOK_PKG}:id/upload_hot_area`, clickable: true, enabled: true },
     ] },
-    { type: "tapRatio", x: 0.1111, y: 0.9 },
   ],
 };
 const NEXT_ACTION = {
   type: "firstSuccess",
   actions: [
-    { type: "ui2TapAny", selectors: [{ text: "ถัดไป", enabled: true }, { resourceId: `${TIKTOK_PKG}:id/pje`, enabled: true }] },
-    { type: "xmlTapAny", selectors: [{ text: "ถัดไป", enabled: true }, { resourceId: `${TIKTOK_PKG}:id/pje`, enabled: true }] },
-    { type: "tapRatio", x: 0.7361, y: 0.91 },
+    { type: "ui2TapAny", selectors: [{ text: "ถัดไป", enabled: true }] },
+    { type: "xmlTapAny", selectors: [{ text: "ถัดไป", enabled: true }] },
+    { type: "xmlTapAncestorOfAny", selectors: [{ text: "ถัดไป", enabled: true }] },
   ],
 };
 
@@ -87,11 +89,9 @@ function findUploadButtonByPosition(nodes) {
 }
 
 function findFirstMediaTile(nodes) {
-  // Class alone identifies the grid (there's exactly one GridView on this screen); prefer a
-  // node whose resourceId contains the reference's own value ("jc5") if present, since that
-  // rules out any other GridView more precisely, but don't require it.
-  const grid = nodes.find((node) => node.className === "android.widget.GridView" && node.boundsRect && node.resourceId.includes("jc5"))
-    || nodes.find((node) => node.className === "android.widget.GridView" && node.boundsRect);
+  // Class alone identifies the grid — re-confirmed on a live picker dump that this screen
+  // contains exactly one android.widget.GridView, so no resource-id is needed to disambiguate.
+  const grid = nodes.find((node) => node.className === "android.widget.GridView" && node.boundsRect);
   if (!grid) return null;
   const inGrid = (node) => {
     const b = node.boundsRect;
@@ -109,18 +109,32 @@ function findFirstMediaTile(nodes) {
   )) || null;
 }
 
+const UPLOAD_SCREEN_SELECTORS = [
+  { className: "android.widget.FrameLayout", descContains: "อัปโหลด", enabled: true },
+  { resourceId: `${TIKTOK_PKG}:id/upload_hot_area`, enabled: true },
+];
+
+async function waitForUploadScreen(deviceId, { timeoutMs = 20_000, intervalMs = 1_000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    // Clear any permission dialog sitting on top before looking for the screen behind it.
+    await dismissTikTokPopupIfPresent(deviceId).catch(() => {});
+    if (await xmlWaitAny(deviceId, UPLOAD_SCREEN_SELECTORS, { timeoutMs: intervalMs })) return true;
+    if (Date.now() >= deadline) return false;
+  }
+}
+
 export async function postMediaFlow(deviceId, { log = () => {} } = {}) {
   log("Post: กด Create");
   if (!(await runMappedAction(deviceId, TAP_CREATE_ACTION))) throw new Error("post-media: tapCreate failed");
   await sleep(2_000);
-  // Reference has this as its own explicit step (waitUploadScreen) between tapCreate and
-  // tapUpload — verifies the tap actually navigated before trying to tap Upload. The
-  // descContains guess never matches live (see TAP_UPLOAD_ACTION's comment) but resourceId
-  // does, so this still resolves correctly.
-  if (!(await xmlWaitAny(deviceId, [
-    { className: "android.widget.FrameLayout", descContains: "อัปโหลด", enabled: true },
-    { resourceId: `${TIKTOK_PKG}:id/upload_hot_area`, enabled: true },
-  ], { timeoutMs: 6_000 }))) {
+  // Verifies the tap actually navigated before trying to tap Upload — and, crucially,
+  // dismisses popups WHILE waiting. Android raises TikTok's camera-permission dialog a beat
+  // after Create is tapped; a plain xmlWaitAny just polls for the upload controls and never
+  // clears that dialog, so the wait always expired behind it ("upload screen did not appear
+  // after tapCreate") even though the screen underneath was fine. Only runMappedAction used
+  // to dismiss popups, and this step doesn't go through it.
+  if (!(await waitForUploadScreen(deviceId))) {
     throw new Error("post-media: upload screen did not appear after tapCreate");
   }
   log("Post: กด Upload");

@@ -78,6 +78,30 @@ export async function runDevice(deviceId: string, payload: RunDevicePayload): Pr
   return { running: Boolean(data.running), startedAt: data.startedAt ?? null };
 }
 
+export type RunAllDeviceResult = {
+  deviceId: string;
+  status: "started" | "already-running" | "failed";
+  running?: boolean;
+  startedAt?: string | null;
+  error?: string;
+};
+
+export async function runAllDevices(
+  devices: { deviceId: string; payload: RunDevicePayload }[],
+): Promise<RunAllDeviceResult[]> {
+  const res = await fetch(`${ADB_BRIDGE_URL}/run-all`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      appBaseUrl: window.location.origin,
+      devices: devices.map(({ deviceId, payload }) => ({ deviceId, ...payload })),
+    }),
+  });
+  const data = await res.json() as { ok?: boolean; results?: RunAllDeviceResult[]; error?: string };
+  if (!data.ok || !Array.isArray(data.results)) throw new Error(data.error || "เริ่มงานทุกเครื่องไม่สำเร็จ");
+  return data.results;
+}
+
 export async function stopDevice(deviceId: string): Promise<void> {
   const res = await fetch(`${ADB_BRIDGE_URL}/stop`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId }),

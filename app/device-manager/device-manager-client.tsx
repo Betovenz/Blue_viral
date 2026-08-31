@@ -26,6 +26,8 @@ export default function DeviceManagerClient() {
   const [devices, setDevices] = useState<ManagedDevice[]>([]);
   const [bridgeStatus, setBridgeStatus] = useState<"checking" | "connected" | "offline">("checking");
   const [query, setQuery] = useState("");
+  const [scrcpyError, setScrcpyError] = useState("");
+  const [scrcpySerial, setScrcpySerial] = useState("");
 
   async function refreshDevices() {
     setBridgeStatus("checking");
@@ -47,6 +49,29 @@ export default function DeviceManagerClient() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     refreshDevices();
   }, []);
+
+  useEffect(() => {
+    if (!scrcpyError) return;
+    const timer = window.setTimeout(() => setScrcpyError(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [scrcpyError]);
+
+  async function openScrcpy(serial: string) {
+    setScrcpyError("");
+    setScrcpySerial(serial);
+    try {
+      const res = await fetch(`${ADB_BRIDGE_URL}/devices/${encodeURIComponent(serial)}/scrcpy`, {
+        method: "POST",
+        signal: AbortSignal.timeout(6000),
+      });
+      const data: { ok: boolean; error?: string } = await res.json();
+      if (!data.ok) setScrcpyError(data.error || "เปิด scrcpy ไม่สำเร็จ");
+    } catch {
+      setScrcpyError("เปิด scrcpy ไม่สำเร็จ — ADB Bridge ไม่ตอบสนอง");
+    } finally {
+      setScrcpySerial("");
+    }
+  }
 
   function updateDevice(serial: string, patch: Partial<DeviceRegistryEntry>) {
     writeDeviceRegistry(serial, patch);
@@ -87,6 +112,13 @@ export default function DeviceManagerClient() {
           </div>
         )}
 
+        {scrcpyError && (
+          <div className={styles.bridgeWarning}>
+            <Smartphone />
+            {scrcpyError}
+          </div>
+        )}
+
         <div className={styles.toolbar}>
           <input
             className={styles.search}
@@ -109,7 +141,13 @@ export default function DeviceManagerClient() {
           ) : (
             <div className={styles.grid}>
               {filtered.map((device) => (
-                <DeviceCard key={device.serial} device={device} onChange={(patch) => updateDevice(device.serial, patch)} />
+                <DeviceCard
+                  key={device.serial}
+                  device={device}
+                  onChange={(patch) => updateDevice(device.serial, patch)}
+                  onOpenScrcpy={() => void openScrcpy(device.serial)}
+                  scrcpyPending={scrcpySerial === device.serial}
+                />
               ))}
             </div>
           )}
@@ -119,12 +157,25 @@ export default function DeviceManagerClient() {
   );
 }
 
-function DeviceCard({ device, onChange }: { device: ManagedDevice; onChange: (patch: Partial<DeviceRegistryEntry>) => void }) {
+function DeviceCard({ device, onChange, onOpenScrcpy, scrcpyPending }: {
+  device: ManagedDevice;
+  onChange: (patch: Partial<DeviceRegistryEntry>) => void;
+  onOpenScrcpy: () => void;
+  scrcpyPending: boolean;
+}) {
   const stateClass = STATE_CLASS[device.state];
   return (
     <div className={`${styles.card} ${device.shownOnPost ? styles.shown : ""}`}>
       <div className={styles.cardTop}>
-        <div className={styles.cardIcon}><Smartphone /></div>
+        <button
+          type="button"
+          className={styles.cardIcon}
+          title="เปิด scrcpy — ควบคุมหน้าจอเครื่องนี้แบบสด"
+          disabled={device.state !== "device" || scrcpyPending}
+          onClick={onOpenScrcpy}
+        >
+          <Smartphone />
+        </button>
         <label className={styles.toggle} title="แสดงในหน้าโพสต์ TikTok ADB">
           <input
             type="checkbox"

@@ -362,10 +362,10 @@ export default function TikTokWebClient() {
     applyScheduleToQueue(true);
   }, [autoSetSchedule, hydrated, mode, scheduleAt, scheduleGap]);
 
-  function addResult(result: ResultRow, queuedAt: number, finalizeOverride?: PublishMode) {
+  async function addResult(result: ResultRow, queuedAt: number, finalizeOverride?: PublishMode) {
     if (!result.outputUrl) return;
     const suggestion = suggestFromResult(result);
-    enqueueClips([{
+    await enqueueClips([{
       id: id("result"),
       label: result.projectTitle,
       mediaUrl: result.outputUrl || "",
@@ -379,7 +379,7 @@ export default function TikTokWebClient() {
   }
 
   function quickAddResult(result: ResultRow, finalizeOverride: PublishMode) {
-    addResult(result, Date.now(), finalizeOverride);
+    void addResult(result, Date.now(), finalizeOverride);
     setJustAddedIds((current) => new Map(current).set(result.id, finalizeOverride));
   }
 
@@ -410,7 +410,7 @@ export default function TikTokWebClient() {
           caption: "", suggestedCaption: file.name.replace(/\.[^.]+$/, ""), suggestedHashtags: ["BlueViral"],
         });
       }
-      enqueueClips(uploaded, queuedAt);
+      await enqueueClips(uploaded, queuedAt);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "อัปโหลดวิดีโอไม่สำเร็จ");
     } finally {
@@ -475,19 +475,39 @@ export default function TikTokWebClient() {
     return true;
   }
 
-  function enqueueClips(queuedClips: Clip[], queuedAt: number, finalizeOverride?: PublishMode) {
+  async function enqueueClips(queuedClips: Clip[], queuedAt: number, finalizeOverride?: PublishMode) {
     const effectiveMode = finalizeOverride ?? mode;
     if (!queuedClips.length || !queueSettingsValid(queuedClips.length, queuedAt, effectiveMode)) return;
     const scheduleOffset = jobs.filter((job) => job.finalize === "schedule").length;
+    const assisted = await Promise.all(queuedClips.map(async (clip) => {
+      if (captionMode !== "ai") return null;
+      try {
+        const response = await localBridgeFetch("/api/content-assistant/tiktok-copy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: clip.label, career: clip.career, summary: clip.suggestedCaption }),
+          signal: AbortSignal.timeout(45_000),
+        });
+        const payload = await response.json() as { ok?: boolean; data?: { caption?: string; hashtags?: string[] } };
+        if (!response.ok || !payload.ok || !payload.data?.caption) return null;
+        const hashtags = normalizeTikTokHashtags(payload.data.hashtags || []);
+        return hashtags.length === 5 ? { caption: payload.data.caption.trim(), hashtags } : null;
+      } catch {
+        // A missing/unreachable key must not block queueing; existing metadata/local copy
+        // remains the deterministic fallback.
+        return null;
+      }
+    }));
     const next = queuedClips.map((clip, index): PostJob => {
       const randomCopy = randomTikTokPostCopy({ career: clip.career, suggestedHashtags: clip.suggestedHashtags });
-      const aiHashtags = normalizeTikTokHashtags([...clip.suggestedHashtags, ...randomCopy.hashtags]);
+      const aiCopy = assisted[index];
+      const aiHashtags = aiCopy?.hashtags || normalizeTikTokHashtags([...clip.suggestedHashtags, ...randomCopy.hashtags]);
       return {
         id: id("tiktok"),
         label: clip.label,
         mediaUrl: clip.mediaUrl,
         resultId: clip.resultId,
-        caption: (clip.caption || (captionMode === "ai" ? clip.suggestedCaption : randomCopy.caption) || randomCopy.caption).trim(),
+        caption: (clip.caption || (captionMode === "ai" ? aiCopy?.caption || clip.suggestedCaption : randomCopy.caption) || randomCopy.caption).trim(),
         hashtags: captionMode === "ai" ? aiHashtags : randomCopy.hashtags,
         finalize: effectiveMode,
         scheduleAt: effectiveMode === "schedule" ? addMinutes(scheduleAt, scheduleGap * (scheduleOffset + index)) : "",
@@ -573,7 +593,7 @@ export default function TikTokWebClient() {
     for (const job of runnable) {
       if (!jobs.find((item) => item.id === job.id)?.account?.installId && job.account) patchJob(job.id, { account: job.account });
     }
-    setRunning(true); stopRequested.current = false; setError(""); setNotice(""); setShowLogs(true);
+    setRunning(true); stopRequested.current = false; setError(""); setNotice("");
     try {
       for (const job of runnable) {
         if (stopRequested.current) {
@@ -735,7 +755,7 @@ export default function TikTokWebClient() {
               <button type="button" role="radio" aria-checked={captionMode === "ai"} className={captionMode === "ai" ? styles.activeCaptionMode : ""} onClick={() => setCaptionMode("ai")}><Bot />AI คิด Caption</button>
               <button type="button" role="radio" aria-checked={captionMode === "random"} className={captionMode === "random" ? styles.activeCaptionMode : ""} onClick={() => setCaptionMode("random")}><Shuffle />สุ่มจากระบบ</button>
             </div>
-            <small>{captionMode === "ai" ? "ใช้ Caption/Hashtag จากข้อมูล AI และ Metadata ของ Project" : "สุ่มแนวอาชีพและให้กำลังใจตอนเพิ่มเข้า Queue"} · ระบบจำค่าที่เลือกล่าสุดเป็นค่าเริ่มต้น</small>
+            <small>{captionMode === "ai" ? "ถ้ามี API Key ระบบจะคิด Caption และ 5 Hashtag จากชื่อวิดีโอ แล้วใช้ Metadata เป็นตัวสำรอง" : "สุ่มแนวอาชีพและให้กำลังใจตอนเพิ่มเข้า Queue"} · ระบบจำค่าที่เลือกล่าสุดเป็นค่าเริ่มต้น</small>
           </div>
         </section>
       </aside>
@@ -820,7 +840,7 @@ export default function TikTokWebClient() {
       </div>
     </div>, document.body)}
 
-    {confirmDialog && <div className={styles.popupScrim} onClick={() => setConfirmDialog(null)}>
+    {confirmDialog && <div className={`${styles.popupScrim} ${styles.confirmScrim}`} onClick={() => setConfirmDialog(null)}>
       <div className={`${styles.popup} ${styles.confirmPopup}`} onClick={(event) => event.stopPropagation()}>
         <div className={styles.confirmBody}>
           <span className={styles.confirmIcon}><CircleAlert /></span>

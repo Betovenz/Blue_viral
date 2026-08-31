@@ -33,4 +33,6 @@ test("story format picker follows the selected mood and avoids the current forma
   assert.notEqual(drama, uplifting);
   assert.notEqual(nextDrama, drama);
   assert.equal(careerStoryFormatPool("อื่นๆ"), careerStoryFormatPool("สร้างแรงบันดาลใจ"));
+  assert.match(drama, /น้ำตา|เจ็บปวด|จากไป|หลุดมือ/);
+  assert.match(pickCareerStoryFormat("ซึ้งกินใจ", () => 0), /น้ำตา|จากลา|ความทรงจำ|ครั้งสุดท้าย/);
 });

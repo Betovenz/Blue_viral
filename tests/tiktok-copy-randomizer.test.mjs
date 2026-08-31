@@ -38,7 +38,8 @@ test("TikTok Queue cards own editable caption and hashtag copy with no default f
   assert.match(client, /useState<CaptionMode>\("ai"\)/);
   assert.match(client, /settings\.captionMode === "ai" \|\| settings\.captionMode === "random"/);
   assert.match(client, /settings\.autoThink \? "ai" : "random"/);
-  assert.match(client, /captionMode === "ai" \? clip\.suggestedCaption : randomCopy\.caption/);
+  assert.match(client, /\/api\/content-assistant\/tiktok-copy/);
+  assert.match(client, /hashtags\.length === 5/);
   assert.doesNotMatch(client, /ปิดตะกร้า|ตะกร้าปิดถาวร|lockedSetting|ShieldCheck/);
   assert.match(client, /basketDisabled:\s*true/);
   assert.match(client, /AI คิด Caption/);

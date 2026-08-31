@@ -11,7 +11,9 @@ import { readDeviceRegistry } from "../device-manager/device-registry-store";
 import { DeviceMultiPickerModal } from "./device-picker-modal";
 import { SettingsModal } from "./settings-modal";
 import { TimePickerModal } from "./time-picker-modal";
-import { fetchDeviceLogs, fetchSchedule, runDevice, saveSchedule, stopAllDevices, stopDevice } from "./adb-post-api";
+import { fetchDeviceLogs, fetchDeviceStatus, fetchSchedule, runAllDevices, runDevice, saveSchedule, stopAllDevices, stopDevice } from "./adb-post-api";
+import { prependRollingLogLines, selectFreshDeviceLogs } from "./log-buffer.mjs";
+import { readRunSession, saveLogLines, saveSeenCursors } from "./run-session-store";
 import {
   DEFAULT_DEVICE_SETTINGS, appendPresetToAllDevices, readDeviceSettings, readDeviceText,
   writeDeviceSettings, writeDeviceText, type DeviceSettings,
@@ -271,10 +273,9 @@ export default function TikTokAdbClient() {
   const [devices, setDevices] = useState<DeviceRow[]>([]);
   const [bridgeStatus, setBridgeStatus] = useState<"checking" | "connected" | "offline">("checking");
 
-  // Every F1/F2/Post/Random/caption/search/comment value below is scoped to whichever
-  // device is "current" (the first checkbox-selected device, matching the reference app's
-  // currentDevice concept) — switching devices must not bleed one device's values into
-  // another's. See device-settings-store.ts.
+  // One selected device keeps its own settings. Selecting every device switches the page to
+  // shared-settings mode: the visible F1/F2/Warmup/text values are the single source used by
+  // every device, so Start All cannot silently revive older per-device values.
   const [settings, setSettings] = useState<DeviceSettings>(DEFAULT_DEVICE_SETTINGS);
   const [f1Hashtags, setF1Hashtags] = useState("");
   const [f2Searches, setF2Searches] = useState("");
@@ -290,12 +291,17 @@ export default function TikTokAdbClient() {
   const [stopAllBusy, setStopAllBusy] = useState(false);
   const [scheduleSaving, setScheduleSaving] = useState(false);
 
-  const [logLines, setLogLines] = useState<string[]>([]);
+  // Seeded from the cross-navigation store, not [] - see run-session-store.ts. Lazy initialiser
+  // so the read happens once on mount rather than on every render.
+  const [logLines, setLogLines] = useState<string[]>(() => readRunSession().logLines);
   const clearedLogRef = useRef<string[]>([]);
+
+  // Mirror every change back out, so leaving the page mid-run keeps the log.
+  useEffect(() => { saveLogLines(logLines); }, [logLines]);
 
   function pushLog(message: string) {
     const stamp = new Date().toLocaleTimeString("th-TH", { hour12: false });
-    setLogLines((prev) => [...prev, `[${stamp}] ${message}`]);
+    setLogLines((prev) => prependRollingLogLines(prev, [`[${stamp}] ${message}`]));
   }
   function clearLog() {
     clearedLogRef.current = logLines;
@@ -303,11 +309,12 @@ export default function TikTokAdbClient() {
   }
   function restoreLog() {
     if (!clearedLogRef.current.length) return;
-    setLogLines((prev) => [...prev, ...clearedLogRef.current]);
+    setLogLines((prev) => [...prev, ...clearedLogRef.current].slice(0, 500));
     clearedLogRef.current = [];
   }
 
   const selectedDevices = devices.filter((d) => d.selected);
+  const allDevicesSelected = devices.length > 0 && selectedDevices.length === devices.length;
   const hasSelectedDevice = selectedDevices.length > 0;
   const settingsDeviceLabel = hasSelectedDevice
     ? selectedDevices.map((d) => d.model || d.serial).join(", ")
@@ -317,16 +324,34 @@ export default function TikTokAdbClient() {
   const currentDeviceSerial = selectedDevices[0]?.serial ?? null;
   const knownDeviceSerials = devices.map((d) => d.serial);
 
+  /* eslint-disable react-hooks/set-state-in-effect -- switching devices hydrates React fields from the per-device localStorage record */
   useEffect(() => {
     // Loading this device's saved settings/text on switch is exactly the "synchronize with
     // an external system" case the lint rule expects an escape hatch for — localStorage,
     // not React state, is the source of truth here.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setSettings(readDeviceSettings(currentDeviceSerial));
-    setF1Hashtags(readDeviceText("caption", currentDeviceSerial));
-    setF2Searches(readDeviceText("search", currentDeviceSerial));
-    setPostComments(readDeviceText("comment", currentDeviceSerial));
+    if (!currentDeviceSerial) {
+      setSettings(DEFAULT_DEVICE_SETTINGS);
+      setF1Hashtags("");
+      setF2Searches("");
+      setPostComments("");
+      return;
+    }
+    const savedSettings = readDeviceSettings(currentDeviceSerial);
+    const savedHashtags = readDeviceText("caption", currentDeviceSerial);
+    const savedSearches = readDeviceText("search", currentDeviceSerial);
+    const savedComments = readDeviceText("comment", currentDeviceSerial);
+    const initialHashtags = savedHashtags || sampleLines(DEFAULT_F1_HASHTAG_LINES, 5).join("\n");
+    const initialSearches = savedSearches || sampleLines(DEFAULT_F2_SEARCH_LINES, 2).join("\n");
+    const initialComments = savedComments || sampleLines(DEFAULT_POST_COMMENT_LINES, 5).join("\n");
+    if (!savedHashtags) writeDeviceText("caption", currentDeviceSerial, initialHashtags);
+    if (!savedSearches) writeDeviceText("search", currentDeviceSerial, initialSearches);
+    if (!savedComments) writeDeviceText("comment", currentDeviceSerial, initialComments);
+    setSettings(savedSettings);
+    setF1Hashtags(initialHashtags);
+    setF2Searches(initialSearches);
+    setPostComments(initialComments);
   }, [currentDeviceSerial]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   // Refreshes the schedule-row video/device summary source: selectedMediaOrder comes from
   // this device's saved schedule (the same value the Settings modal's media-selection grid
@@ -370,46 +395,69 @@ export default function TikTokAdbClient() {
     });
   }, [scheduleMediaOrder]);
 
-  // Polls the bridge's live automation log for every currently-running device and mirrors
-  // new lines into the page's own log panel, so a real run (push/open TikTok/tap/etc) is
-  // visible while it happens instead of only at start/stop.
-  const seenLogCounts = useRef<Record<string, number>>({});
+  // Polls both logs AND authoritative backend run state. A fire-and-forget run can finish or
+  // fail between requests; keeping only the optimistic local `true` left the button stuck on
+  // Stop until the user manually stopped an already-dead job.
+  // Use a concrete log-entry cursor, not lines.length. The Bridge keeps a ring buffer, so its
+  // length stops increasing at the cap even while new entries continue replacing old ones.
+  const [initialRunSession] = useState(readRunSession);
+  const seenLogCursors = useRef<Record<string, string>>(initialRunSession.seenCursors);
+  const legacySeenLogCounts = useRef<Record<string, number>>(initialRunSession.seenCounts);
   useEffect(() => {
     const runningSerials = Object.entries(runStates).filter(([, running]) => running).map(([serial]) => serial);
     if (!runningSerials.length) return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
+    const poll = () => {
       for (const serial of runningSerials) {
-        fetchDeviceLogs(serial).then((lines) => {
+        Promise.all([fetchDeviceLogs(serial), fetchDeviceStatus(serial)]).then(([lines, status]) => {
           if (cancelled) return;
-          const seen = seenLogCounts.current[serial] || 0;
-          const fresh = lines.slice(seen);
+          const { fresh, nextCursor } = selectFreshDeviceLogs(
+            lines,
+            seenLogCursors.current[serial],
+            legacySeenLogCounts.current[serial] || 0,
+          );
+          if (nextCursor && nextCursor !== seenLogCursors.current[serial]) {
+            seenLogCursors.current[serial] = nextCursor;
+            delete legacySeenLogCounts.current[serial];
+            saveSeenCursors(seenLogCursors.current);
+          }
           if (fresh.length) {
-            seenLogCounts.current[serial] = lines.length;
-            for (const line of fresh) pushLog(`[${serial}] ${line.message}`);
+            const stamp = new Date().toLocaleTimeString("th-TH", { hour12: false });
+            const formatted = fresh.map((line) => `[${stamp}] [${serial}] ${line.message}`);
+            setLogLines((prev) => prependRollingLogLines(prev, formatted));
+          }
+          if (!status.running) {
+            setRunStates((prev) => (prev[serial] ? { ...prev, [serial]: false } : prev));
           }
         }).catch(() => {});
       }
-    }, 2_000);
+    };
+    poll();
+    const timer = window.setInterval(poll, 1_000);
     return () => { cancelled = true; window.clearInterval(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [JSON.stringify(runStates)]);
 
   function updateSettings(patch: Partial<DeviceSettings>) {
     setSettings((prev) => ({ ...prev, ...patch }));
-    writeDeviceSettings(currentDeviceSerial, patch);
+    const targets = allDevicesSelected ? knownDeviceSerials : (currentDeviceSerial ? [currentDeviceSerial] : []);
+    for (const serial of targets) writeDeviceSettings(serial, patch);
   }
   function updateF1Hashtags(value: string) {
     setF1Hashtags(value);
-    writeDeviceText("caption", currentDeviceSerial, value);
+    const targets = allDevicesSelected ? knownDeviceSerials : (currentDeviceSerial ? [currentDeviceSerial] : []);
+    for (const serial of targets) writeDeviceText("caption", serial, value);
+    updateSettings({ useDefaultHashtagPool: false });
   }
   function updateF2Searches(value: string) {
     setF2Searches(value);
-    writeDeviceText("search", currentDeviceSerial, value);
+    const targets = allDevicesSelected ? knownDeviceSerials : (currentDeviceSerial ? [currentDeviceSerial] : []);
+    for (const serial of targets) writeDeviceText("search", serial, value);
   }
   function updatePostComments(value: string) {
     setPostComments(value);
-    writeDeviceText("comment", currentDeviceSerial, value);
+    const targets = allDevicesSelected ? knownDeviceSerials : (currentDeviceSerial ? [currentDeviceSerial] : []);
+    for (const serial of targets) writeDeviceText("comment", serial, value);
   }
 
   // Port of addPresetToAllDevices — appends dedup'd preset lines to every known device's
@@ -420,6 +468,10 @@ export default function TikTokAdbClient() {
       if (kind === "caption") setF1Hashtags(readDeviceText("caption", currentDeviceSerial));
       if (kind === "search") setF2Searches(readDeviceText("search", currentDeviceSerial));
       if (kind === "comment") setPostComments(readDeviceText("comment", currentDeviceSerial));
+    }
+    if (kind === "caption") {
+      for (const serial of knownDeviceSerials) writeDeviceSettings(serial, { useDefaultHashtagPool: true });
+      setSettings((current) => ({ ...current, useDefaultHashtagPool: true }));
     }
     pushLog(`${label}: เพิ่มค่าเริ่มต้นแล้ว ${touched} เครื่อง`);
   }
@@ -482,11 +534,17 @@ export default function TikTokAdbClient() {
   // startAll() may run for a device that isn't the "current" one (whose values live in
   // React state), so this can't just reuse `settings`/`f1Hashtags` etc.
   function buildRunPayload(serial: string, useVisibleValues = false) {
-    const isCurrentDevice = useVisibleValues || serial === currentDeviceSerial;
+    // "เลือกทั้งหมด" deliberately ignores old per-device records and sends the exact values
+    // currently visible on the page to every worker in the batch.
+    const isCurrentDevice = useVisibleValues || allDevicesSelected || serial === currentDeviceSerial;
     const deviceSettings = isCurrentDevice ? settings : readDeviceSettings(serial);
+    const visibleCaptionText = isCurrentDevice ? f1Hashtags : readDeviceText("caption", serial);
     return {
       settings: deviceSettings as unknown as Record<string, unknown>,
-      captionPoolText: isCurrentDevice ? f1Hashtags : readDeviceText("caption", serial),
+      // The textbox is a five-tag preview. When it still represents the system default,
+      // send the full catalog so postFlow can draw a fresh five-tag set for every video.
+      // A manually edited textbox remains authoritative and is sent exactly as entered.
+      captionPoolText: deviceSettings.useDefaultHashtagPool ? DEFAULT_F1_HASHTAG_LINES.join("\n") : visibleCaptionText,
       searchPoolText: isCurrentDevice ? f2Searches : readDeviceText("search", serial),
       commentPoolText: isCurrentDevice ? postComments : readDeviceText("comment", serial),
     };
@@ -513,23 +571,49 @@ export default function TikTokAdbClient() {
     }
   }
   async function startAll() {
-    if (!selectedDevices.length) { pushLog("Start ทั้งหมด: ยังไม่ได้เลือก Device"); return; }
+    // "Start ทั้งหมด" targets every online device shown on this page. Checkbox selection
+    // only chooses which device(s) the editors/Settings apply to; tying Start All to that
+    // selection made the button silently start just the first/current device.
+    const onlineDevices = devices.filter((device) => device.state === "device");
+    if (!onlineDevices.length) { pushLog("Start ทั้งหมด: ไม่พบ Device ที่ออนไลน์"); return; }
+    const alreadyRunning = onlineDevices.filter((device) => runStates[device.serial]);
+    const targets = onlineDevices.filter((device) => !runStates[device.serial]);
+    if (!targets.length) {
+      pushLog(`Start ทั้งหมด: ทั้ง ${alreadyRunning.length} เครื่องกำลัง Running อยู่แล้ว`);
+      return;
+    }
     setStartAllBusy(true);
-    let failedCount = 0;
+    let results: Awaited<ReturnType<typeof runAllDevices>> = [];
     try {
-      for (const device of selectedDevices) {
-        try {
-          await runDevice(device.serial, buildRunPayload(device.serial));
-          setRunStates((prev) => ({ ...prev, [device.serial]: true }));
-        } catch {
-          failedCount += 1;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 3_500));
+      // One batch request avoids the browser's per-host connection limit when 100+ devices
+      // are enabled. The Bridge validates every live ADB serial and registers all workers.
+      results = await runAllDevices(targets.map((device) => ({
+        deviceId: device.serial,
+        payload: buildRunPayload(device.serial),
+      })));
+      const runningSerials = results.flatMap((result) =>
+        result.status === "started" || result.status === "already-running" ? [result.deviceId] : []);
+      if (runningSerials.length) {
+        setRunStates((prev) => Object.fromEntries([
+          ...Object.entries(prev),
+          ...runningSerials.map((serial) => [serial, true]),
+        ]));
       }
+      results.forEach((result) => {
+        if (result.status === "failed") {
+          pushLog(`Start ไม่สำเร็จ — ${result.deviceId}: ${result.error || "unknown"}`);
+        }
+      });
+    } catch (reason) {
+      pushLog(`Start ทั้งหมดไม่สำเร็จ — ${reason instanceof Error ? reason.message : String(reason)}`);
     } finally {
       setStartAllBusy(false);
     }
-    pushLog(failedCount ? `Start ทั้งหมด: ล้มเหลว ${failedCount} เครื่อง` : `Start ทั้งหมดสำเร็จ (${selectedDevices.length} เครื่อง)`);
+    const startedCount = results.filter((result) => result.status === "started").length;
+    const bridgeAlreadyRunning = results.filter((result) => result.status === "already-running").length;
+    const failedCount = results.filter((result) => result.status === "failed").length;
+    const totalAlreadyRunning = alreadyRunning.length + bridgeAlreadyRunning;
+    pushLog(`Start ทั้งหมด: เริ่ม ${startedCount}/${onlineDevices.length} เครื่อง${totalAlreadyRunning ? ` · Running อยู่แล้ว ${totalAlreadyRunning}` : ""}${failedCount ? ` · ล้มเหลว ${failedCount}` : ""}`);
   }
   function stopAll() {
     if (!selectedDevices.length) { pushLog("Stop ทั้งหมด: ไม่มี Device ที่เลือก"); return; }
@@ -591,11 +675,64 @@ export default function TikTokAdbClient() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Rehydrate which devices are ACTUALLY running, from the Bridge, whenever the device list
+  // arrives. runStates was previously written only by the Start/Stop handlers, so after
+  // navigating away and back it was {} even with a run still in progress: the log poller below
+  // exits early when nothing is marked running, so it never restarted (log panel stayed frozen)
+  // and the button read "Start" for a device that was mid-run - pressing it would have queued a
+  // second run on the same device. The Bridge is the authority on this, so ask it.
+  useEffect(() => {
+    if (!knownDeviceSerials.length) return;
+    let cancelled = false;
+    Promise.all(knownDeviceSerials.map((serial) => fetchDeviceStatus(serial)
+      .then((status) => [serial, status.running] as const)
+      .catch(() => [serial, false] as const)))
+      .then((entries) => {
+        if (cancelled) return;
+        setRunStates((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const [serial, running] of entries) {
+            if (Boolean(next[serial]) === running) continue;
+            next[serial] = running;
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
+      });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [knownDeviceSerials.join(",")]);
+
   function toggleDevice(serial: string, selected: boolean) {
     setDevices((prev) => prev.map((d) => (d.serial === serial ? { ...d, selected } : d)));
   }
   function selectAllDevices() {
+    // Snapshot the page's complete visible configuration into every device immediately.
+    // Subsequent edits stay synchronized through updateSettings/update*Text above.
+    const sourceSerial = currentDeviceSerial || knownDeviceSerials[0] || null;
+    const sharedSettings = currentDeviceSerial ? settings : readDeviceSettings(sourceSerial);
+    const sharedHashtags = currentDeviceSerial
+      ? f1Hashtags
+      : (readDeviceText("caption", sourceSerial) || sampleLines(DEFAULT_F1_HASHTAG_LINES, 5).join("\n"));
+    const sharedSearches = currentDeviceSerial
+      ? f2Searches
+      : (readDeviceText("search", sourceSerial) || sampleLines(DEFAULT_F2_SEARCH_LINES, 2).join("\n"));
+    const sharedComments = currentDeviceSerial
+      ? postComments
+      : (readDeviceText("comment", sourceSerial) || sampleLines(DEFAULT_POST_COMMENT_LINES, 5).join("\n"));
+    for (const serial of knownDeviceSerials) {
+      writeDeviceSettings(serial, sharedSettings);
+      writeDeviceText("caption", serial, sharedHashtags);
+      writeDeviceText("search", serial, sharedSearches);
+      writeDeviceText("comment", serial, sharedComments);
+    }
+    setSettings(sharedSettings);
+    setF1Hashtags(sharedHashtags);
+    setF2Searches(sharedSearches);
+    setPostComments(sharedComments);
     setDevices((prev) => prev.map((d) => ({ ...d, selected: true })));
+    pushLog(`เลือกทั้งหมด: ใช้ค่า F1/F2/Warmup ชุดเดียวกับหน้าปัจจุบัน ${knownDeviceSerials.length} เครื่อง`);
   }
   function clearDeviceSelection() {
     setDevices((prev) => prev.map((d) => ({ ...d, selected: false })));
@@ -691,7 +828,12 @@ export default function TikTokAdbClient() {
             text={f1Hashtags}
             onTextChange={updateF1Hashtags}
             textPlaceholder="แฮชแท็กที่จะแนบไปกับการแอด"
-            onUseDefault={() => { updateF1Hashtags(sampleLines(DEFAULT_F1_HASHTAG_LINES, 5).join("\n")); pushLog("F1: ใช้ค่าเริ่มต้น (สุ่ม 5 แฮชแท็ก)"); }}
+            onUseDefault={() => {
+              const next = sampleLines(DEFAULT_F1_HASHTAG_LINES, 5).join("\n");
+              updateF1Hashtags(next);
+              updateSettings({ useDefaultHashtagPool: true });
+              pushLog("F1: สุ่มตัวอย่าง 5 แฮชแท็กแล้ว · ทุกวิดีโอจะสุ่มชุดใหม่");
+            }}
             onAddAll={() => addPresetToAll("caption", sampleLines(DEFAULT_F1_HASHTAG_LINES, 5), "F1")}
             onApplyAll={() => applyAllFlow({
               f1Enabled: settings.f1Enabled, f1AddCount: settings.f1AddCount, f1Repeat: settings.f1Repeat,
@@ -716,7 +858,7 @@ export default function TikTokAdbClient() {
             text={f2Searches}
             onTextChange={updateF2Searches}
             textPlaceholder="คำค้นหาที่จะใช้แอดเพื่อน"
-            onUseDefault={() => { updateF2Searches(DEFAULT_F2_SEARCH_LINES.join("\n")); pushLog("F2: ใช้ค่าเริ่มต้น"); }}
+            onUseDefault={() => { updateF2Searches(sampleLines(DEFAULT_F2_SEARCH_LINES, 2).join("\n")); pushLog("F2: สุ่มคำค้นหาแล้ว"); }}
             onAddAll={() => addPresetToAll("search", DEFAULT_F2_SEARCH_LINES, "F2")}
             onApplyAll={() => applyAllFlow({
               f2Enabled: settings.f2Enabled, f2WaitAfterF1: settings.f2WaitAfterF1, f2AddCount: settings.f2AddCount,
@@ -746,7 +888,7 @@ export default function TikTokAdbClient() {
                   type="button"
                   className={styles.iconBtn}
                   title="ใช้ค่าเริ่มต้น"
-                  onClick={() => { updatePostComments(DEFAULT_POST_COMMENT_LINES.join("\n")); pushLog("Post: ใช้ค่าเริ่มต้น"); }}
+                  onClick={() => { updatePostComments(sampleLines(DEFAULT_POST_COMMENT_LINES, 5).join("\n")); pushLog("Post: สุ่มคอมเมนต์แล้ว"); }}
                 ><Download /></button>
               </div>
             </div>

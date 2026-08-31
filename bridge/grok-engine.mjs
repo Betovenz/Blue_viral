@@ -45,14 +45,14 @@ async function downloadGrokVideo(mediaUrl, input, context) {
   if (!response.ok) throw new Error(`Grok video download failed (HTTP ${response.status})`);
   const bytes = await readLimited(response, MAX_VIDEO_BYTES);
   const filename = `${String(input.jobId || "grok").replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 100)}-${Date.now()}.mp4`;
-  const categoryDir = path.join(context.mediaDir, "final");
+  const categoryDir = path.join(context.mediaDir, "storyboard");
   fs.mkdirSync(categoryDir, { recursive: true });
   const localFile = path.join(categoryDir, filename);
   fs.writeFileSync(localFile, bytes);
   const durationSeconds = validateVideoFile(localFile, 10, "Grok video");
   return {
     localFile,
-    localUrl: `${context.mediaBaseUrl}/media/final/${encodeURIComponent(filename)}`,
+    localUrl: `${context.mediaBaseUrl}/media/storyboard/${encodeURIComponent(filename)}`,
     durationSeconds,
   };
 }

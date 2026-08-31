@@ -12,6 +12,7 @@ import {
 import { loadPageSettings, overwritePageSettings } from "@/lib/client/page-settings";
 import { localBridgeFetch } from "@/lib/client/local-bridge";
 import { defaultCharacterAppearancePrompt, randomCharacterAppearancePrompt } from "@/lib/data/character-prompt-randomizer.mjs";
+import { GROK_ENABLED } from "@/lib/client/feature-flags";
 import { AppShell, CharacterPortrait, ProviderBadge } from "../ui";
 import { ConfirmDeleteModal } from "../shared-modals";
 
@@ -506,7 +507,7 @@ export default function CharactersClient() {
             <option value="all">ทุกเพศ</option><option value="male">ชาย</option><option value="female">หญิง</option>
           </select>
           <select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value as "all" | Provider)}>
-            <option value="all">ทุกระบบ</option><option value="google-flow">Google Flow</option><option value="grok">Grok</option>
+            <option value="all">ทุกระบบ</option><option value="google-flow">Google Flow</option>{GROK_ENABLED && <option value="grok">Grok</option>}
           </select>
           <button className="outline-btn" onClick={() => { setSearch(""); setGenderFilter("all"); setProviderFilter("all"); }}><X />ล้างตัวกรอง</button>
         </section>
@@ -592,7 +593,7 @@ export default function CharactersClient() {
               </div>
               {form.generateWithAi ? <div className="provider-choice provider-buttons ai-provider-choice" role="radiogroup" aria-label="เลือก Provider สำหรับสร้างตัวละคร">
                 <button type="button" role="radio" aria-checked={form.provider === "google-flow"} className={form.provider === "google-flow" ? "active-provider" : ""} onClick={() => update("provider", "google-flow")}><ProviderBadge provider="Google Flow" large /></button>
-                <button type="button" role="radio" aria-checked={form.provider === "grok"} className={form.provider === "grok" ? "active-provider" : ""} onClick={() => update("provider", "grok")}><ProviderBadge provider="Grok" large /></button>
+                {GROK_ENABLED && <button type="button" role="radio" aria-checked={form.provider === "grok"} className={form.provider === "grok" ? "active-provider" : ""} onClick={() => update("provider", "grok")}><ProviderBadge provider="Grok" large /></button>}
               </div> : <div className="external-image-note"><ImagePlus /><span><strong>ปิดการสร้างรูปด้วย AI</strong><small>แนบรูปอ้างอิงด้านล่างได้ถ้าต้องการ ระบบจะไม่สร้าง Character image ด้วย Flow หรือ Grok</small></span></div>}
               {form.generateWithAi && <><label>แนบรูป Ref ให้ AI <small>(ไม่บังคับ · ภาพผลลัพธ์ 3:4)</small></label>
                 <label className={`ai-reference-upload ${generationReference ? "has-image" : ""}`}>

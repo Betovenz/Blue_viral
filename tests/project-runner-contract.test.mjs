@@ -335,6 +335,10 @@ test("TikTok Web publishing pins an account, keeps baskets disabled, and support
   assert.match(publisher, /applyDisclosure/);
   assert.match(publisher, /Content disclosure/);
   assert.match(publisher, /button\[data-testid="post_video_button"\]/);
+  assert.match(publisher, /blueviral\.fetchTikTokMedia/);
+  assert.match(background, /message\?\.type === "blueviral\.fetchTikTokMedia"/);
+  assert.match(background, /64 \* 1024 \* 1024/);
+  assert.match(server, /Access-Control-Allow-Private-Network/);
   assert.doesNotMatch(`${server}\n${background}\n${publisher}`, /attachProduct|productId|productCta/);
 });
 

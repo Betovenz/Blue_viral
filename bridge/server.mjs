@@ -21,7 +21,9 @@ import { createFlowAccountStatusService } from "./flow-account-status.mjs";
 import { grokSessionCredentials, grokSessionStatus, persistGrokSession } from "./provider-session-store.mjs";
 import { getPageSettings, overwritePageSettings } from "./page-settings-store.mjs";
 import { deleteCharacterLog, getCharacterLog, overwriteCharacterLog } from "./character-log-store.mjs";
+import { deleteFinalVideoLogs, listFinalVideoLogs, migrateGeneratedMediaLayout, reconcileFinalVideoLogs } from "./final-video-log-store.mjs";
 import { assertPromptApiKeyConfigured, deleteApiKey, getApiKeyStatus, saveApiKeys, testApiKey } from "./api-key-store.mjs";
+import { generateTikTokCopy } from "./content-assistant.mjs";
 import { changePassword as changeAuthPassword, currentUser, destroySession, login as authLogin } from "./auth-store.mjs";
 import { announcements as licenseAnnouncements } from "./license-server-client.mjs";
 import {
@@ -119,6 +121,14 @@ function migrateLegacyMedia() {
 }
 
 migrateLegacyMedia();
+const mediaLayoutMigration = migrateGeneratedMediaLayout(MEDIA_DIR);
+if (mediaLayoutMigration.movedStoryboardVideos > 0) {
+  console.log(`[Blue Viral] Moved ${mediaLayoutMigration.movedStoryboardVideos} scene video(s) into Storyboard media`);
+}
+const finalVideoLogReconciliation = reconcileFinalVideoLogs(MEDIA_DIR);
+if (finalVideoLogReconciliation.created > 0) {
+  console.log(`[Blue Viral] Recovered ${finalVideoLogReconciliation.created} historical Final video log(s)`);
+}
 
 function isAllowedMediaOrigin(origin) {
   return WEB_ORIGINS.has(origin) || /^https:\/\/(?:[A-Za-z0-9-]+\.)*tiktok\.com$/i.test(origin);
@@ -427,7 +437,12 @@ function tikTokAccountPayload() {
   return { accounts, profiles };
 }
 
-async function scanTikTokAccount(installId, { interactive = true } = {}) {
+async function scanTikTokAccount(requestedInstallId, { interactive = true } = {}) {
+  // A saved account is locked to an installId, but the Extension re-mints that id whenever its
+  // storage is reset, so the id on file can be dead while its Chrome profile is open and fine.
+  // Resolve to the Extension that is actually live in the same browser profile, and retire the
+  // dead row so the account card stops showing a permanently "offline" profile.
+  const installId = browserProfileWake.liveInstallId(requestedInstallId) || requestedInstallId;
   const known = extensionProfiles().find((profile) => profile.installId === installId);
   if (!known?.compatible) throw new Error("Selected TikTok Extension/Profile is not available");
   const result = await command("scanTikTokProfile", { interactive, cleanupAfterSuccess: true }, 45_000, installId, { reconnectGraceMs: 18_000 });
@@ -438,13 +453,23 @@ async function scanTikTokAccount(installId, { interactive = true } = {}) {
     profileLabel: selected?.meta?.profileLabel || known.profileLabel,
     connected: true,
   });
+  if (installId !== requestedInstallId) {
+    addTikTokPostLog("info", "account.remap", "Extension profile re-registered under a new install id", {
+      from: requestedInstallId,
+      to: installId,
+    });
+    try { deleteTikTokAccount({ installId: requestedInstallId }); } catch {}
+  }
   if (!account) throw new Error("Selected TikTok profile returned an invalid identity");
   saveTikTokAccounts([account]);
   return account;
 }
 
 async function scanAllTikTokAccounts() {
-  const profiles = extensionProfiles().filter((profile) => profile.compatible);
+  // Only profiles whose Extension is connected right now. Retired installIds (one per past
+  // Extension re-install, all pointing at the same Chrome profile) can never answer, and
+  // scanning them made every refresh burn a full wake timeout per dead id.
+  const profiles = extensionProfiles().filter((profile) => profile.compatible && profile.connected);
   const accounts = [];
   const errors = [];
   for (const profile of profiles) {
@@ -624,8 +649,11 @@ const server = http.createServer(async (request, response) => {
   const origin = String(request.headers.origin || "");
   const url = new URL(request.url || "/", `http://${HOST}:${activePort}`);
   if (request.method === "OPTIONS") {
+    const allowedOrigin = isAllowedMediaOrigin(origin);
+    const privateNetworkRequested = String(request.headers["access-control-request-private-network"] || "").toLowerCase() === "true";
     response.writeHead(204, {
-      ...(WEB_ORIGINS.has(origin) ? { "Access-Control-Allow-Origin": origin, Vary: "Origin" } : {}),
+      ...(allowedOrigin ? { "Access-Control-Allow-Origin": origin, Vary: "Origin" } : {}),
+      ...(allowedOrigin && privateNetworkRequested ? { "Access-Control-Allow-Private-Network": "true" } : {}),
       "Access-Control-Allow-Headers": "Content-Type, X-File-Name, Authorization",
       "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
     });
@@ -641,6 +669,27 @@ const server = http.createServer(async (request, response) => {
       extensionConnected: extensionCompatibility().ok,
       extensionVersion: EXPECTED_EXTENSION_VERSION,
     }, origin);
+  }
+  if (request.method === "GET" && url.pathname === "/api/final-video-logs") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    try {
+      const results = listFinalVideoLogs(MEDIA_DIR, `http://${HOST}:${activePort}`);
+      return json(response, 200, { ok: true, data: { results } }, origin);
+    } catch (error) {
+      return json(response, 500, { ok: false, error: cleanError(error) }, origin);
+    }
+  }
+  if (request.method === "DELETE" && url.pathname === "/api/final-video-logs") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    try {
+      const data = deleteFinalVideoLogs(MEDIA_DIR, {
+        id: url.searchParams.get("id"),
+        queueItemId: url.searchParams.get("queueItemId"),
+      });
+      return json(response, 200, { ok: true, data }, origin);
+    } catch (error) {
+      return json(response, 400, { ok: false, error: cleanError(error) }, origin);
+    }
   }
   if (request.method === "GET" && url.pathname === "/api/page-settings") {
     if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
@@ -719,6 +768,15 @@ const server = http.createServer(async (request, response) => {
       return json(response, 400, { ok: false, error: cleanError(error) }, origin);
     }
   }
+  if (request.method === "POST" && url.pathname === "/api/content-assistant/tiktok-copy") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    try {
+      const input = await body(request);
+      return json(response, 200, { ok: true, data: await generateTikTokCopy(input) }, origin);
+    } catch (error) {
+      return json(response, 400, { ok: false, error: cleanError(error) }, origin);
+    }
+  }
 
   // Login/session — ported from BKode_tiktok_ADB's authApi.js/authService.js (see
   // auth-store.mjs for the PBKDF2/session details this mirrors).
@@ -763,8 +821,13 @@ const server = http.createServer(async (request, response) => {
   if (request.method === "GET" && url.pathname.startsWith("/media/")) {
     const name = decodeURIComponent(url.pathname.slice("/media/".length));
     if (!/^(?:(?:character|storyboard|final)\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) return json(response, 400, { ok: false, error: "invalid media name" }, origin);
-    const filePath = path.join(MEDIA_DIR, name);
+    let filePath = path.join(MEDIA_DIR, name);
     try {
+      // Keep old database URLs playable after legacy scene clips are moved
+      // physically out of final/ and into storyboard/.
+      if (!fs.existsSync(filePath) && name.startsWith("final/") && /-scene-\d+-.*\.(?:mp4|webm|mov|m4v)$/i.test(path.basename(name))) {
+        filePath = path.join(MEDIA_DIR, "storyboard", path.basename(name));
+      }
       const stat = fs.statSync(filePath);
       const extension = path.extname(name).toLowerCase();
       const contentType = extension === ".png" ? "image/png" : extension === ".jpg" || extension === ".jpeg" ? "image/jpeg" : extension === ".webp" ? "image/webp" : "video/mp4";
@@ -956,12 +1019,24 @@ const server = http.createServer(async (request, response) => {
       }
       const account = normalizeTikTokAccount(input.account);
       if (!account) throw new Error("Select a TikTok account before running the Queue");
-      const installId = account.installId;
+      const installId = browserProfileWake.liveInstallId(account.installId) || account.installId;
       const knownProfile = extensionProfiles().find((profile) => profile.installId === installId);
       if (!knownProfile?.compatible) throw new Error(`Selected TikTok profile is not available (${account.profileLabel})`);
       const liveAccount = await scanTikTokAccount(installId, { interactive: true });
-      if (account.uniqueId && liveAccount.uniqueId !== account.uniqueId) {
-        throw new Error(`TikTok account mismatch: Queue is locked to @${account.uniqueId}, but this profile is ${liveAccount.uniqueId ? `@${liveAccount.uniqueId}` : "unidentified"}`);
+      // Only a POSITIVE mismatch blocks the run: the live profile reports a different handle,
+      // i.e. the browser profile really is signed into another account. An unreadable identity
+      // is not evidence of a mismatch - it just means the scan could not see a page carrying
+      // the handle (a Studio/upload tab, or a render that had not rehydrated yet) - and
+      // failing on it made a correct, signed-in profile unpostable.
+      if (account.uniqueId && liveAccount.uniqueId && liveAccount.uniqueId !== account.uniqueId) {
+        throw new Error(`TikTok account mismatch: Queue is locked to @${account.uniqueId}, but this profile is @${liveAccount.uniqueId}`);
+      }
+      if (account.uniqueId && !liveAccount.uniqueId) {
+        addTikTokPostLog("warn", "queue.identity", "Could not read the TikTok handle from the profile; continuing on the locked account", {
+          jobId: input.jobId,
+          installId,
+          account: `@${account.uniqueId}`,
+        });
       }
       const loginState = await liveProviderLoginState("tiktok", installId);
       if (loginState !== "signed_in" || liveAccount.loginState !== "signed_in") {
@@ -1429,10 +1504,20 @@ async function reusableBridgeAt(port) {
   }
 }
 
+// Windows does not always report a taken port as EADDRINUSE. When another process holds the
+// port on 0.0.0.0 with exclusive access, a later bind to the more specific 127.0.0.1 comes
+// back as EACCES instead — and the same code is used for ports inside a Windows/Hyper-V
+// reserved range. Both mean exactly what EADDRINUSE means for us ("this port is unusable,
+// try the next one"), but only EADDRINUSE was handled, so the bridge threw out of this
+// handler and the process died on startup. Seen live: an unrelated app (xiaowei.exe) bound
+// 0.0.0.0:22222, the bridge exited with EACCES, and the whole app then showed "Local Bridge
+// ไม่ทำงาน" with the Extension offline and queue items left stuck on Processing.
+const PORT_UNAVAILABLE_CODES = new Set(["EADDRINUSE", "EACCES"]);
+
 function listenBridge() {
   server.once("error", async (error) => {
     const canScan =
-      error?.code === "EADDRINUSE"
+      PORT_UNAVAILABLE_CODES.has(error?.code)
       && !process.env.BLUE_VIRAL_BRIDGE_PORT
       && activePort < DEFAULT_PORT + PORT_SCAN_SPAN;
     if (!canScan) throw error;

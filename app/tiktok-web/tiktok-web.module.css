@@ -167,6 +167,14 @@
   padding: 20px;
   background: rgba(20, 34, 56, .45);
 }
+/* The confirm dialog asks about something in ANOTHER popup (e.g. "delete this account?" raised
+   from the account picker), so it has to sit above them. Every popup on this page shares
+   .popupScrim at the same z-index, which makes DOM order the tiebreaker — and the confirm is
+   rendered before the account picker, so the picker painted over it and swallowed the clicks
+   on ยกเลิก/ตกลง. */
+.confirmScrim {
+  z-index: 300;
+}
 .popup {
   display: flex;
   flex-direction: column;

@@ -15,33 +15,30 @@ const ATTR_RE = /(\w[\w-]*)="([^"]*)"/g;
 const BOUNDS_RE = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/;
 
 // Android only lets one process hold the UiAutomation connection at a time. Once a ui2
-// (Appium) session is live for this device, a separate raw `uiautomator dump` invocation gets
-// silently killed (confirmed live: an 8-byte "Killed" result instead of real XML) — so if the
-// raw dump looks broken, fall back to asking the ALREADY-live ui2 session for its own page
-// source instead of fighting it for the connection. Never creates a new ui2 session here
-// (peekUi2Driver only returns one if a flow's own ui2Tap call already made one).
+// (Appium) session is live, raw `uiautomator dump` must NOT run first: it fights Appium for
+// that exclusive connection and was measured blocking one phone for 106 seconds while its
+// peers finished the same action in 6-10 seconds. Read the already-live session directly.
+// Raw ADB is only the fallback for devices that do not have an Appium session yet.
 export async function dumpXml(deviceId) {
-  // exec-out avoids the extra `adb pull` round-trip the reference also avoids.
-  const { stdout } = await adb(deviceId, ["exec-out", "uiautomator", "dump", "/dev/tty"], { encoding: "utf8", timeoutMs: 15_000 });
-  if (stdout.includes("<hierarchy")) return stdout;
   const driver = peekUi2Driver(deviceId);
-  if (!driver) return stdout;
-  try {
-    // driver.getPageSource() is a plain HTTP call to Appium with no client-side timeout of
-    // its own — if Appium/UiAutomator2's response ever stalls (confirmed live: F1 sat stuck
-    // for ~9.5 minutes between two ordinary steps, with no other candidate in the whole
-    // call chain that isn't already time-bounded), this call had nothing capping it. Every
-    // mapped action dumps XML at least once (dismissTikTokPopupIfPresent runs before each
-    // one), and a ui2 session is active for nearly all of F1/F2, so this fallback path runs
-    // constantly — bounding it turns a rare unbounded stall into, at worst, an 8s delay
-    // before falling back to the (already broken/empty) raw dump output.
-    return await Promise.race([
-      driver.getPageSource(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("getPageSource timed out")), 8_000)),
-    ]);
-  } catch {
-    return stdout;
+  if (driver) {
+    try {
+      return await Promise.race([
+        driver.getPageSource(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("getPageSource timed out")), 5_000)),
+      ]);
+    } catch {
+      // Do not try raw uiautomator while this session still owns UiAutomation. An empty tree
+      // makes the current selector fail fast; the next UI2 action can recover the session.
+      return "";
+    }
   }
+  // exec-out avoids the extra `adb pull` round-trip when no Appium session exists yet.
+  const { stdout } = await adb(deviceId, ["exec-out", "uiautomator", "dump", "/dev/tty"], {
+    encoding: "utf8",
+    timeoutMs: 8_000,
+  });
+  return stdout;
 }
 
 export function extractNodes(xml) {

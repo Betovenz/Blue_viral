@@ -358,9 +358,9 @@ export async function listResults() {
 export async function deleteResult(id: string) {
   const d1 = getD1();
   const result = await d1
-    .prepare("DELETE FROM results WHERE id = ? RETURNING id")
+    .prepare("DELETE FROM results WHERE id = ? RETURNING id, queue_item_id AS queueItemId")
     .bind(id)
-    .first<{ id: string }>();
+    .first<{ id: string; queueItemId: string | null }>();
   if (!result) throw new DataError(404, "RESULT_NOT_FOUND", "Result not found");
   return result;
 }
@@ -381,7 +381,10 @@ export async function markResultPosted(id: string) {
 export async function deletePostedResults() {
   const d1 = getD1();
   const rows = await d1
-    .prepare("DELETE FROM results WHERE json_extract(metadata_json, '$.tiktokPosted') = 1 RETURNING id")
-    .all<{ id: string }>();
-  return { deletedIds: rows.results.map((row: { id: string }) => row.id) };
+    .prepare("DELETE FROM results WHERE json_extract(metadata_json, '$.tiktokPosted') = 1 RETURNING id, queue_item_id AS queueItemId")
+    .all<{ id: string; queueItemId: string | null }>();
+  return {
+    deletedIds: rows.results.map((row) => row.id),
+    deletedQueueItemIds: rows.results.map((row) => row.queueItemId).filter((value): value is string => Boolean(value)),
+  };
 }

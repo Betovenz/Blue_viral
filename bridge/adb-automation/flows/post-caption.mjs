@@ -8,22 +8,25 @@ import { inputTextByAppiumUnicodeIme } from "../text-input.mjs";
 import { deleteText } from "../device-gestures.mjs";
 import { ui2Find } from "../ui2.mjs";
 import { dumpXml, extractNodes } from "../ui-xml.mjs";
-import { TIKTOK_PKG } from "../constants.mjs";
 
-// Class alone leads (the caption screen has exactly one EditText); resourceId + tapRatio
-// (the reference's own values) are kept as the very last resort only.
+// The caption box is anchored on TikTok's own hint text, not on "the only EditText on the
+// screen". Same defect class as the comment box had in loop.mjs: a screen that also carries a
+// search/other input makes "any EditText" ambiguous, and the caption would be typed into the
+// wrong field with nothing in the log to say so. No fixed coordinates and no obfuscated
+// per-build id (h00) — the hint string is language-level and present on every device.
+const CAPTION_HINT = "เพิ่มคำอธิบาย";
+
 const TAP_CAPTION_INPUT_ACTION = {
   type: "firstSuccess",
   actions: [
     { type: "ui2TapAny", selectors: [
+      { textContains: CAPTION_HINT, className: "android.widget.EditText", enabled: true },
       { className: "android.widget.EditText", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/h00`, className: "android.widget.EditText", enabled: true },
     ] },
     { type: "xmlTapAny", selectors: [
+      { textContains: CAPTION_HINT, className: "android.widget.EditText", enabled: true },
       { className: "android.widget.EditText", clickable: true, enabled: true },
-      { resourceId: `${TIKTOK_PKG}:id/h00`, className: "android.widget.EditText", enabled: true },
     ] },
-    { type: "tapRatio", x: 0.3069, y: 0.205 },
   ],
 };
 
@@ -40,7 +43,7 @@ async function verifyCaptionFilled(deviceId, text, { timeoutMs = 5_000, interval
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = captionFieldValue(extractNodes(await dumpXml(deviceId)));
-    if (value && value !== "เพิ่มคำอธิบาย..." && (!firstLine || value.includes(firstLine))) return true;
+    if (value && !value.startsWith(CAPTION_HINT) && (!firstLine || value.includes(firstLine))) return true;
     if (Date.now() >= deadline) return false;
     await sleep(intervalMs);
   }
@@ -56,7 +59,8 @@ async function verifyCaptionFilled(deviceId, text, { timeoutMs = 5_000, interval
 // downstream need to know this, since a silent setValue no-op (no exception, but TikTok's
 // custom EditText ignores the programmatic setText) looks identical to success from here.
 async function typeCaptionText(deviceId, text) {
-  const input = await ui2Find(deviceId, { className: "android.widget.EditText" }, { timeoutMs: 15_000 });
+  const input = await ui2Find(deviceId, { textContains: CAPTION_HINT, className: "android.widget.EditText" }, { timeoutMs: 4_000 })
+    || await ui2Find(deviceId, { className: "android.widget.EditText" }, { timeoutMs: 6_000 });
   if (input) {
     try {
       await input.click();

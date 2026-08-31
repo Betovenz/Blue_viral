@@ -4,8 +4,8 @@ import { DataError } from "@/lib/data/errors";
 import { pickCareerStoryFormat } from "@/lib/data/career-story-format-library.js";
 import { createProject } from "@/lib/data/projects";
 import { enqueueProject } from "@/lib/data/queue";
+import { randomAutoplayCareer } from "@/lib/data/career-library.mjs";
 
-const careers = ["นักดับเพลิง", "พยาบาล", "ครู", "ตำรวจ", "เชฟ", "ช่างยนต์", "นักบิน", "สัตวแพทย์"];
 const tones = ["สมจริง เข้มข้น และให้กำลังใจ", "อบอุ่น มีความหวัง และเป็นธรรมชาติ", "ตื่นเต้น กระชับ และเห็นการตัดสินใจชัดเจน"];
 
 function sample<T>(items: readonly T[]): T {
@@ -28,14 +28,17 @@ export async function POST(request: Request) {
     const requestedSceneCount = Number(payload.sceneCount);
     const sceneCount = Number.isInteger(requestedSceneCount) && requestedSceneCount >= 1 && requestedSceneCount <= 10 ? requestedSceneCount : 1;
     const videoPromptMode = payload.videoPromptMode === "api-assisted" ? "api-assisted" : "local-template";
+    const requestedMood = typeof payload.cinematicMood === "string" && autoplayMoods.includes(payload.cinematicMood)
+      ? payload.cinematicMood
+      : "random";
     const validVideoModels = ["abra_r2v_4s", "abra_r2v_6s", "abra_r2v_8s", "abra_r2v_10s", "veo_3_1_r2v_lite_low_priority", "veo_3_1_r2v_lite"];
     const requestedVideoModel = typeof payload.videoModel === "string" && validVideoModels.includes(payload.videoModel)
       ? payload.videoModel as "abra_r2v_4s" | "abra_r2v_6s" | "abra_r2v_8s" | "abra_r2v_10s" | "veo_3_1_r2v_lite_low_priority" | "veo_3_1_r2v_lite"
       : undefined;
     const created: Array<{ project: Awaited<ReturnType<typeof createProject>>; queueItem: Awaited<ReturnType<typeof enqueueProject>> }> = [];
     for (let index = 0; index < count; index += 1) {
-      const career = requestedCareer || sample(careers);
-      const cinematicMood = sample(autoplayMoods);
+      const career = requestedCareer || randomAutoplayCareer();
+      const cinematicMood = requestedMood === "random" ? sample(autoplayMoods) : requestedMood;
       const storyType = pickCareerStoryFormat(cinematicMood, Math.random);
       const gender = Math.random() > 0.5 ? "female" : "male";
       const project = await createProject({

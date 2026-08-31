@@ -60,7 +60,18 @@ export function saveTikTokAccounts(values = []) {
   for (const value of values) {
     const next = normalizeTikTokAccount(value);
     if (!next) continue;
-    byInstallId.set(next.installId, { ...byInstallId.get(next.installId), ...next });
+    const prior = byInstallId.get(next.installId);
+    // A scan that reaches the profile but cannot read the identity off the page (wrong tab,
+    // page still rehydrating) returns empty uniqueId/avatar. Merging that as-is wiped the
+    // handle and avatar the card was already showing and, worse, made the Queue's
+    // "locked to @handle" guard fail against its own account. Keep what we already knew.
+    byInstallId.set(next.installId, {
+      ...prior,
+      ...next,
+      uniqueId: next.uniqueId || prior?.uniqueId || "",
+      nickname: next.uniqueId ? next.nickname : (prior?.uniqueId ? prior.nickname : next.nickname),
+      avatar: next.avatar || prior?.avatar || "",
+    });
   }
   const rows = [...byInstallId.values()].slice(0, 24);
   writeJson(accountsFile, rows);

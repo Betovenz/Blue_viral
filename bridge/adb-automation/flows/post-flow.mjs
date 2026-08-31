@@ -60,7 +60,7 @@ export async function postFlow(deviceId, media, cfg = {}, { log = () => {} } = {
     throw error;
   } finally {
     await cleanupPushedMedia(deviceId, remotePath);
-    await cleanupLocalTempFile(media.localFilePath);
+    await cleanupLocalTempFile(media.localFilePath, media.cacheKey);
     await home(deviceId).catch(() => {});
   }
 }

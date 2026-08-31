@@ -7,6 +7,7 @@ import { flowAccountPresentation } from "@/lib/client/flow-account-status.mjs";
 import { connectFlowProvider, refreshFlowAccountStatus, useFlowAccountStatus } from "@/lib/client/flow-account-status-store";
 import { grokAccountPresentation } from "@/lib/client/grok-account-status.mjs";
 import { connectGrokProvider, refreshGrokAccountStatus, useGrokAccountStatus } from "@/lib/client/grok-account-status-store";
+import { GROK_ENABLED } from "@/lib/client/feature-flags";
 import { StatusToast } from "./shared-modals";
 
 type BusyAction = "" | "flow-connect" | "flow-refresh" | "grok-connect" | "grok-refresh";
@@ -89,7 +90,7 @@ export function FlowAccountSidebarStatus() {
         )}
       </div>
 
-      <div
+      {GROK_ENABLED && <div
         className={`sidebar-status-row grok ${busy === "grok-connect" ? "connecting" : grok.tone}`}
         role="status"
         aria-live="polite"
@@ -109,7 +110,7 @@ export function FlowAccountSidebarStatus() {
             <RefreshCcw className={busy === "grok-refresh" ? "spin" : ""} />
           </button>
         )}
-      </div>
+      </div>}
     </div>
 
     <StatusToast message={notice.message} tone={notice.tone} onClose={() => setNotice((current) => ({ ...current, message: "" }))} />

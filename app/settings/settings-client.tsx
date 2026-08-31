@@ -26,9 +26,9 @@ type Notice = { tone: "success" | "error" | "info"; text: string } | null;
 type PendingConfirm = { title: string; message: string; confirmLabel?: string; tone?: "danger" | "primary"; onConfirm: () => void };
 
 const PROVIDERS: Array<{ key: ProviderKey; name: string; description: string; placeholder: string }> = [
-  { key: "openai", name: "OpenAI", description: "คิดสคริปต์ แคปชั่น และ Prompt — ใช้ gpt-4o-mini เป็นค่าเริ่มต้น", placeholder: "sk-…" },
-  { key: "openrouter", name: "OpenRouter", description: "ตัวเลือกสำรองสำหรับงาน AI เมื่อไม่ใช้ OpenAI", placeholder: "sk-or-…" },
-  { key: "gemini", name: "Gemini", description: "Google Gemini API สำหรับงานข้อความและมัลติโหมด", placeholder: "AIza…" },
+  { key: "openai", name: "OpenAI", description: "คิด 5 Hashtag จากชื่อวิดีโอ และวางบท/รูปแบบเรื่องตามอารมณ์ภาพยนตร์", placeholder: "sk-…" },
+  { key: "openrouter", name: "OpenRouter", description: "ตัวเลือกสำรองสำหรับคิด Hashtag บท และ Storyboard เมื่อไม่ใช้ OpenAI", placeholder: "sk-or-…" },
+  { key: "gemini", name: "Gemini", description: "ช่วยคิด Hashtag บท และรูปแบบเนื้อเรื่องให้ตรงกับอารมณ์ภาพยนตร์", placeholder: "AIza…" },
   { key: "kie", name: "KIE.ai", description: "API สำหรับงานสร้างภาพ วิดีโอ และเครื่องมือสื่อของ KIE", placeholder: "วาง KIE API key…" },
 ];
 
@@ -173,7 +173,7 @@ export function SettingsClient() {
           <span className="settings-count">{Object.values(status).filter((row) => row.configured).length}/4 พร้อมใช้</span>
         </div>
 
-        <p className="settings-prompt-priority">Prompt Generate Video ใช้ลำดับอัตโนมัติ: OpenAI → OpenRouter → Gemini โดย KIE.ai ใช้สำหรับงานสื่อและไม่ถูกนำมาคิด Prompt</p>
+        <p className="settings-prompt-priority">เมื่อบันทึกคีย์ ระบบใช้ช่วยคิด 5 Hashtag จากชื่อวิดีโอ และช่วยวางบท/รูปแบบเนื้อเรื่อง/Storyboard ตามอารมณ์ภาพยนตร์ในโหมด API ช่วยคิด โดยเรียง OpenAI → OpenRouter → Gemini ส่วน KIE.ai ใช้เฉพาะงานสื่อ</p>
 
         <div className="settings-provider-grid" aria-busy={loading}>
           {PROVIDERS.map((provider) => {

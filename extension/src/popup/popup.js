@@ -1,6 +1,11 @@
+// Grok is built but not in use yet, so it is hidden from the popup rather than removed —
+// the provider plumbing (background.js, provider-status.js) is untouched and flipping this
+// back to true restores the row. Mirrors GROK_ENABLED in the web app's lib/client/feature-flags.ts.
+const GROK_ENABLED = false;
+
 const LABELS = {
   google_flow: "Google Flow",
-  grok: "Grok",
+  ...(GROK_ENABLED ? { grok: "Grok" } : {}),
   tiktok: "TikTok",
 };
 

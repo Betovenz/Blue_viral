@@ -8,9 +8,11 @@ import {
   List, LoaderCircle, Minus, MoreVertical, Play, Plus, RefreshCcw,
   Settings2, Shuffle, Sparkles, TimerReset, Trash2,
 } from "lucide-react";
+import { GROK_ENABLED } from "@/lib/client/feature-flags";
 import { useExtensionBridgeStatus } from "@/lib/client/extension-status";
 import { localBridgeFetch } from "@/lib/client/local-bridge";
 import { resolveDashboardVideoSummary } from "@/lib/data/dashboard-video-summary.mjs";
+import { CINEMATIC_MOODS } from "@/lib/data/create-project-settings.mjs";
 import { AppShell, GoogleGIcon, GrokLogo, ProviderBadge } from "./ui";
 import { ConfirmDeleteModal, ModalFrame, VideoModal, VideoPlayButton } from "./shared-modals";
 import { DraftsModal } from "./drafts-modal";
@@ -253,6 +255,7 @@ export default function DashboardClient() {
   const [autoPlayCareer, setAutoPlayCareer] = useState("");
   const [autoPlayCount, setAutoPlayCount] = useState("1");
   const [autoPlaySceneCount, setAutoPlaySceneCount] = useState(1);
+  const [autoPlayMood, setAutoPlayMood] = useState("random");
   const [autoPlayVideoModel, setAutoPlayVideoModel] = useState<VideoModel>("abra_r2v_10s");
   const [autoPlayPromptMode, setAutoPlayPromptMode] = useState<"local-template" | "api-assisted">("local-template");
   const [promptApiReady, setPromptApiReady] = useState(false);
@@ -302,7 +305,9 @@ export default function DashboardClient() {
       .then((payload: { ok?: boolean; data?: { providers?: Record<string, { configured?: boolean }> } }) => {
         if (cancelled || payload.ok !== true) return;
         const providers = payload.data?.providers || {};
-        setPromptApiReady(["openai", "openrouter", "gemini"].some((key) => providers[key]?.configured));
+        const ready = ["openai", "openrouter", "gemini"].some((key) => providers[key]?.configured);
+        setPromptApiReady(ready);
+        if (ready) setAutoPlayPromptMode("api-assisted");
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -473,6 +478,7 @@ export default function DashboardClient() {
         career: autoPlayCareer.trim() || undefined,
         count: autoPlayCountValue,
         sceneCount: autoPlaySceneCount,
+        cinematicMood: autoPlayMood,
         videoModel: autoProvider === "google-flow" ? autoPlayVideoModel : undefined,
         videoPromptMode: autoPlayPromptMode,
       }),
@@ -711,6 +717,13 @@ export default function DashboardClient() {
             <span>จำนวน Project</span>
             <input inputMode="numeric" value={autoPlayCount} onChange={(event) => setAutoPlayCount(event.target.value.replace(/[^0-9]/g, ""))} placeholder="ไม่กรอก = 1" />
           </label>
+          <label>
+            <span>อารมณ์ภาพยนตร์</span>
+            <select value={autoPlayMood} onChange={(event) => setAutoPlayMood(event.target.value)}>
+              <option value="random">สุ่มอารมณ์</option>
+              {CINEMATIC_MOODS.filter((mood) => mood !== "อื่นๆ").map((mood) => <option key={mood} value={mood}>{mood}</option>)}
+            </select>
+          </label>
           <div className="bv2-autoplay-mode">
             <span>จำนวนฉาก</span>
             <div className="cp-stepper">
@@ -723,7 +736,7 @@ export default function DashboardClient() {
             <span>ระบบสร้างวิดีโอ</span>
             <div className="cp-provider-seg">
               <button type="button" className={autoProvider === "google-flow" ? "on" : ""} onClick={() => setAutoProvider("google-flow")}><GoogleGIcon />Google Flow</button>
-              <button type="button" className={autoProvider === "grok" ? "on" : ""} disabled title="Grok ปิดใช้งานชั่วคราว" onClick={() => setAutoProvider("grok")}><GrokLogo />Grok <small>(ปิดชั่วคราว)</small></button>
+              {GROK_ENABLED && <button type="button" className={autoProvider === "grok" ? "on" : ""} onClick={() => setAutoProvider("grok")}><GrokLogo />Grok</button>}
             </div>
           </div>
           {autoProvider === "google-flow" && <div className="bv2-autoplay-mode">
