@@ -60,7 +60,13 @@ function browserRoots() {
   ];
 }
 
-function installedBlueViralExtension(profileDir) {
+function extensionManifestFromInstalledPath(entry = {}) {
+  const extensionPath = String(entry?.path || "").trim();
+  if (!extensionPath || !path.isAbsolute(extensionPath)) return null;
+  return readJson(path.join(extensionPath, "manifest.json"));
+}
+
+export function installedBlueViralExtension(profileDir, role = "") {
   const preferences = readJson(path.join(profileDir, "Preferences"));
   const securePreferences = readJson(path.join(profileDir, "Secure Preferences"));
   const settings = {
@@ -69,18 +75,34 @@ function installedBlueViralExtension(profileDir) {
   };
   return Object.values(settings).some((entry) => {
     if (Number(entry?.state ?? 1) === 0) return false;
-    const manifest = entry?.manifest || {};
+    // New Portable builds load the unpacked Extension from
+    // builds/<release>/app/Main Extension. Chrome's Secure Preferences records only
+    // that absolute path and omits the embedded manifest, so matching the old
+    // project-root suffix made every Portable profile invisible. Read the
+    // manifest at Chrome's recorded install path and validate its identity.
+    const manifest = entry?.manifest || extensionManifestFromInstalledPath(entry) || {};
     const name = clean(manifest.name || entry?.name).toLowerCase();
     const description = clean(manifest.description).toLowerCase();
     const extensionPath = normalized(entry?.path || "");
-    return name === "blue viral main extension"
+    const isMain = name === "blue viral main extension"
       || description.includes("main chrome extension for blue viral")
-      || extensionPath.endsWith("\\blue viral beta\\extension")
-      || extensionPath.endsWith("\\blue viral\\extension");
+      || extensionPath.endsWith("\\blue viral beta\\main extension")
+      || extensionPath.endsWith("\\blue viral\\main extension")
+      || extensionPath.includes("\\blue viral portable ") && extensionPath.endsWith("\\app\\main extension");
+    const isTikTok = name === "blue viral support extension"
+      || name === "blue viral tiktok sub extension"
+      || description.includes("tiktok posting support extension for blue viral")
+      || description.includes("tiktok posting sub extension for blue viral")
+      || extensionPath.endsWith("\\blue viral beta\\support extension")
+      || extensionPath.endsWith("\\blue viral\\support extension")
+      || extensionPath.includes("\\blue viral portable ") && extensionPath.endsWith("\\app\\support extension");
+    if (role === "main") return isMain;
+    if (role === "tiktok") return isTikTok;
+    return isMain || isTikTok;
   });
 }
 
-export function discoverWakeableBrowserProfiles() {
+export function discoverWakeableBrowserProfiles(role = "") {
   const rows = [];
   for (const root of browserRoots()) {
     if (!fs.existsSync(root.userDataDir)) continue;
@@ -96,7 +118,7 @@ export function discoverWakeableBrowserProfiles() {
     for (const profileDirectory of directories) {
       const profileDir = path.resolve(root.userDataDir, profileDirectory);
       if (!within(root.userDataDir, profileDir) || !fs.existsSync(path.join(profileDir, "Preferences"))) continue;
-      if (!installedBlueViralExtension(profileDir)) continue;
+      if (!installedBlueViralExtension(profileDir, role)) continue;
       const cached = infoCache[profileDirectory] || {};
       rows.push({
         browser: root.browser,
@@ -210,7 +232,8 @@ export function createBrowserProfileWakeManager({
   function rememberConnected(meta = {}) {
     const installId = clean(meta.installId, 128);
     if (!installId || meta.compatible === false) return null;
-    const discovered = profiles();
+    const role = clean(meta.extensionRole || "main", 20).toLowerCase();
+    const discovered = profiles(role);
     if (!discovered.length) return null;
     const records = knownProfiles?.() || [];
     const record = records.find((row) => row.installId === installId) || meta;
@@ -224,7 +247,7 @@ export function createBrowserProfileWakeManager({
       ? labelMatches[0]
       : discovered.length === 1 ? discovered[0] : null;
     if (!selected) return null;
-    log("info", "extension.bind", "Remembering browser profile for connected Main Extension", {
+    log("info", "extension.bind", `Remembering browser profile for connected ${role === "tiktok" ? "TikTok Sub" : "Main"} Extension`, {
       profile: selected.profileDirectory,
     });
     return rememberBinding(installId, selected);
@@ -237,24 +260,35 @@ export function createBrowserProfileWakeManager({
   // BROWSER PROFILE (userDataDir + profileDirectory), so resolve a retired installId to
   // whichever compatible Extension is live in that same profile instead of waiting out the
   // reconnect timeout for an id that will never come back.
-  function liveInstallId(installId = "") {
+  function liveInstallId(installId = "", requestedRole = "") {
     const wanted = clean(installId, 128);
     if (!wanted) return "";
     const records = knownProfiles?.() || [];
     const self = records.find((row) => row.installId === wanted) || null;
     if (self?.connected) return wanted;
-    const home = mappedProfile(self, profiles());
+    const role = clean(requestedRole || self?.extensionRole || "main", 20).toLowerCase();
+    const home = mappedProfile(self, profiles(role));
     if (!home) return wanted;
-    const live = records.find((row) =>
-      row.installId !== wanted && row.connected && row.compatible !== false && mappedProfile(row, [home]));
-    return live ? clean(live.installId, 128) : wanted;
+    const replacement = records
+      .filter((row) => row.installId !== wanted
+        && row.compatible !== false
+        && String(row.extensionRole || "main") === role
+        && mappedProfile(row, [home]))
+      .sort((left, right) =>
+        Number(Boolean(right.connected)) - Number(Boolean(left.connected))
+        || String(right.lastSeen || right.lastConnectedAt || "").localeCompare(String(left.lastSeen || left.lastConnectedAt || "")))[0];
+    // The newest installId bound to the same Chrome profile remains the correct reconnect
+    // target even while its socket is temporarily offline. Waiting for the retired id would
+    // always time out because reloading an unpacked Extension never recreates that id.
+    return replacement ? clean(replacement.installId, 128) : wanted;
   }
 
   function reconcileKnownBindings() {
-    const discovered = profiles();
     const records = (knownProfiles?.() || []).filter((row) => row.compatible);
     let count = 0;
     for (const record of records) {
+      const role = clean(record.extensionRole || "main", 20).toLowerCase();
+      const discovered = profiles(role);
       const existing = mappedProfile(record, discovered);
       if (existing) {
         rememberBinding(record.installId, existing);
@@ -275,16 +309,18 @@ export function createBrowserProfileWakeManager({
   }
 
   async function wake(action, data = {}, installId = "", options = {}) {
-    const key = `${clean(installId, 128) || "active"}:${clean(action, 80)}`;
+    const role = clean(options.role || (["publishTikTok", "scanTikTokProfile"].includes(action) ? "tiktok" : "main"), 20).toLowerCase();
+    const key = `${role}:${clean(installId, 128) || "active"}:${clean(action, 80)}`;
     if (inFlight.has(key)) return inFlight.get(key);
     const task = (async () => {
-      const discovered = profiles();
+      const discovered = profiles(role);
       if (!discovered.length) {
-        const error = new Error("No Chrome/Edge profile with Blue Viral Main Extension was found");
+        const error = new Error(`No Chrome/Edge profile with Blue Viral ${role === "tiktok" ? "TikTok Sub" : "Main"} Extension was found`);
         error.code = "EXTENSION_PROFILE_NOT_FOUND";
         throw error;
       }
-      const candidates = rankWakeProfiles(discovered, knownProfiles?.() || [], installId);
+      const roleProfiles = (knownProfiles?.() || []).filter((row) => String(row.extensionRole || "main") === role);
+      const candidates = rankWakeProfiles(discovered, roleProfiles, installId);
       const totalTimeoutMs = Math.max(1, Number(options.timeoutMs || timeoutMs));
       const perCandidateTimeoutMs = Math.min(totalTimeoutMs, Math.max(6_000, Math.ceil(totalTimeoutMs / candidates.length)));
       let lastError = null;
@@ -292,7 +328,7 @@ export function createBrowserProfileWakeManager({
         const token = crypto.randomUUID();
         // Wait for whatever Extension actually lives in this browser profile now, not for a
         // retired installId - see liveInstallId() above.
-        const expectedInstallId = liveInstallId(installId);
+        const expectedInstallId = liveInstallId(installId, role);
         const target = wakeUrl(action, data, token, expectedInstallId);
         try {
           log("info", "extension.wake", "Opening saved browser profile for Extension command", {
@@ -302,6 +338,7 @@ export function createBrowserProfileWakeManager({
           const selected = await waitForExtension(expectedInstallId, {
             timeoutMs: perCandidateTimeoutMs,
             signal: options.signal,
+            role,
           });
           rememberBinding(selected.meta.installId, profile);
           return {

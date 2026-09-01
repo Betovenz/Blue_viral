@@ -70,9 +70,9 @@ async function launchTikTok(deviceId, attempt) {
   }
 }
 
-export async function openTikTok(deviceId, { timeoutMs = 60_000 } = {}) {
+async function waitForTikTokReady(deviceId, timeoutMs, attemptOffset = 0) {
   const deadline = Date.now() + timeoutMs;
-  let attempt = 0;
+  let attempt = attemptOffset;
   let nextLaunchAt = 0;
   while (Date.now() < deadline) {
     if (Date.now() >= nextLaunchAt) {
@@ -89,6 +89,25 @@ export async function openTikTok(deviceId, { timeoutMs = 60_000 } = {}) {
     await sleep(700);
   }
   return false;
+}
+
+export async function openTikTok(deviceId, {
+  timeoutMs = 90_000,
+  recoveryAfterMs = 30_000,
+  onRecovery = () => {},
+} = {}) {
+  // Give a normal launch a fair chance first. If TikTok still does not own a rendered feed,
+  // clear its stuck process and retry from a clean state instead of returning a false failure.
+  const initialWindowMs = Math.min(recoveryAfterMs, Math.max(1_000, Math.floor(timeoutMs / 3)));
+  if (await waitForTikTokReady(deviceId, initialWindowMs)) return true;
+
+  try { onRecovery("TikTok ไม่พร้อม — force-stop แล้วกำลังเปิดใหม่"); } catch { /* logging only */ }
+  await forceStopTikTok(deviceId);
+  await sleep(1_200);
+
+  const recoveryWindowMs = Math.max(1_000, timeoutMs - initialWindowMs);
+  // Offset 1 makes the first recovery launch use both monkey and resolved launcher activity.
+  return waitForTikTokReady(deviceId, recoveryWindowMs, 1);
 }
 
 export async function forceStopTikTok(deviceId) {

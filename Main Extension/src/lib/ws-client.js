@@ -16,6 +16,7 @@ export class ReconnectingWS {
     this.urlProvider = urlProvider;
     this.handlers = handlers;
     this.ws = null;
+    this.currentUrl = null;
     this.connecting = false;
     this.backoffMs = INITIAL_BACKOFF_MS;
     this.reconnectTimer = null;
@@ -47,6 +48,7 @@ export class ReconnectingWS {
 
       const socket = new WebSocket(url);
       this.ws = socket;
+      this.currentUrl = url;
 
       socket.addEventListener("open", () => {
         if (this.ws !== socket) return;
@@ -67,7 +69,10 @@ export class ReconnectingWS {
       });
 
       socket.addEventListener("close", (event) => {
-        if (this.ws === socket) this.ws = null;
+        if (this.ws === socket) {
+          this.ws = null;
+          this.currentUrl = null;
+        }
         this.connecting = false;
         this.reconnectCount += 1;
         this.lastDisconnect = {
@@ -112,8 +117,20 @@ export class ReconnectingWS {
       // A fresh discovery attempt below is enough.
     }
     this.ws = null;
+    this.currentUrl = null;
     this.connecting = false;
     void this.ensure();
+  }
+
+  async refreshTarget() {
+    if (this.connecting) return;
+    const discoveredUrl = await this.urlProvider();
+    if (!discoveredUrl) {
+      if (!this.connected) this.scheduleReconnect();
+      return;
+    }
+    if (this.connected && this.currentUrl === discoveredUrl) return;
+    this.reconnectNow();
   }
 
   send(message) {
@@ -127,6 +144,7 @@ export class ReconnectingWS {
   diagnostics() {
     return {
       connected: this.connected,
+      currentUrl: this.currentUrl,
       connectedAt: this.connectedAt,
       lastMessageAt: this.lastMessageAt,
       reconnectCount: this.reconnectCount,

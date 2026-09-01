@@ -301,7 +301,12 @@ export async function probeFlowSession(account, signal = AbortSignal.timeout(60_
   return { authenticated: true, accountInstallId: account.installId };
 }
 
-export async function getFlowCredits(account, signal = AbortSignal.timeout(60_000)) {
+function safeFlowTierCode(value) {
+  const text = typeof value === "string" ? value.trim().toUpperCase() : "";
+  return /^[A-Z0-9_]{1,100}$/.test(text) ? text : null;
+}
+
+export async function getFlowCreditStatus(account, signal = AbortSignal.timeout(60_000)) {
   if (!account?.installId) throw new Error("Flow account is not bound to a Chrome profile");
   let raw;
   try {
@@ -312,11 +317,30 @@ export async function getFlowCredits(account, signal = AbortSignal.timeout(60_00
     }
     throw error;
   }
-  const remainingCredits = Number(raw.credits ?? raw.subscriptionCredits ?? raw.remainingCredits);
+  // A successful /v1/credits response without `credits` is an explicit zero balance.
+  // subscriptionCredits is tier metadata and must not silently replace the spendable balance.
+  const remainingCredits = Number(raw.credits ?? 0);
   if (!Number.isInteger(remainingCredits) || remainingCredits < 0) {
     throw new Error("Google Flow returned invalid remaining credits");
   }
-  return remainingCredits;
+  const rawSubscriptionCredits = raw.subscriptionCredits;
+  const subscriptionCredits = rawSubscriptionCredits === null || rawSubscriptionCredits === undefined
+    ? null
+    : Number(rawSubscriptionCredits);
+  if (subscriptionCredits !== null && (!Number.isInteger(subscriptionCredits) || subscriptionCredits < 0)) {
+    throw new Error("Google Flow returned invalid subscription credits");
+  }
+  return {
+    remainingCredits,
+    subscriptionCredits,
+    userPaygateTier: safeFlowTierCode(raw.userPaygateTier),
+    sku: safeFlowTierCode(raw.sku),
+    serviceTier: safeFlowTierCode(raw.serviceTier),
+  };
+}
+
+export async function getFlowCredits(account, signal = AbortSignal.timeout(60_000)) {
+  return (await getFlowCreditStatus(account, signal)).remainingCredits;
 }
 
 export async function uploadFlowReference(input, context) {

@@ -121,6 +121,9 @@ test("Sidebar presents checking, connected, offline, expired, no-credit and long
   assert.equal(flowAccountPresentation(connected).credits, "เครดิต 321");
   const noCredit = normalizeFlowAccountStatus({ connected: true, authenticated: true, sessionState: "authenticated", accountIdentifier: "owner@example.com", remainingCredits: null });
   assert.equal(flowAccountPresentation(noCredit).credits, "เครดิต —");
+  const authenticatedWithoutCreditMetadata = normalizeFlowAccountStatus({ connected: true, authenticated: true, sessionState: "authenticated", accountIdentifier: null, remainingCredits: null });
+  assert.equal(flowAccountPresentation(authenticatedWithoutCreditMetadata).connection, "Connected");
+  assert.equal(flowAccountPresentation(authenticatedWithoutCreditMetadata).account, "เชื่อมต่อ Flow แล้ว");
   assert.equal(flowAccountPresentation(normalizeFlowAccountStatus({ connected: false, sessionState: "offline" })).account, "ยังไม่ได้เชื่อม Flow");
   assert.equal(flowAccountPresentation(normalizeFlowAccountStatus({ connected: true, sessionState: "needs_login" })).connection, "Login required");
   assert.equal(flowAccountPresentation(normalizeFlowAccountStatus({ connected: true, sessionState: "expired" })).connection, "Session expired");

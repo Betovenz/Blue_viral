@@ -8,10 +8,12 @@
     "@vitejs/plugin-react": "6.0.2",
     "@vitejs/plugin-rsc": "0.5.26",
     "drizzle-orm": "0.45.2",
+    "appium": "3.6.0",
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "vinext": "0.0.50",
     "vite": "8.0.13",
+    "webdriverio": "9.31.2",
     "wrangler": "4.92.0",
     "ws": "8.21.1"
   }

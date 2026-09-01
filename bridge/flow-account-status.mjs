@@ -19,6 +19,11 @@ function safeIdentifier(value) {
   return text ? text.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 200) : null;
 }
 
+function safeTierCode(value) {
+  const text = typeof value === "string" ? value.trim().toUpperCase() : "";
+  return /^[A-Z0-9_]{1,100}$/.test(text) ? text : null;
+}
+
 function accountIdentity(account) {
   return safeIdentifier(account?.id || account?.email || account?.displayName || account?.label);
 }
@@ -33,6 +38,10 @@ function safeStatus(value, checkedAt, freshness = "unavailable") {
     : authenticated ? "authenticated" : connected ? "login_required" : "offline";
   const rawCredits = value?.remainingCredits;
   const credits = rawCredits === null || rawCredits === undefined || rawCredits === "" ? Number.NaN : Number(rawCredits);
+  const rawSubscriptionCredits = value?.subscriptionCredits;
+  const subscriptionCredits = rawSubscriptionCredits === null || rawSubscriptionCredits === undefined || rawSubscriptionCredits === ""
+    ? Number.NaN
+    : Number(rawSubscriptionCredits);
   return {
     provider: "google_flow",
     connected,
@@ -40,6 +49,10 @@ function safeStatus(value, checkedAt, freshness = "unavailable") {
     sessionState,
     accountIdentifier: authenticated ? safeIdentifier(value?.accountIdentifier) : null,
     remainingCredits: Number.isInteger(credits) && credits >= 0 ? credits : null,
+    subscriptionCredits: authenticated && Number.isInteger(subscriptionCredits) && subscriptionCredits >= 0 ? subscriptionCredits : null,
+    userPaygateTier: authenticated ? safeTierCode(value?.userPaygateTier) : null,
+    sku: authenticated ? safeTierCode(value?.sku) : null,
+    serviceTier: authenticated ? safeTierCode(value?.serviceTier) : null,
     checkedAt: new Date(checkedAt).toISOString(),
     freshness: ["live", "cached", "unavailable"].includes(freshness) ? freshness : "unavailable",
   };
@@ -94,7 +107,14 @@ export function createFlowAccountStatusService({
     let retried = false;
     while (true) {
       try {
-        const remainingCredits = await lookupCredits(selected.account);
+        const creditResult = await lookupCredits(selected.account);
+        const creditStatus = creditResult && typeof creditResult === "object"
+          ? creditResult
+          : { remainingCredits: creditResult };
+        const rawRemainingCredits = creditStatus.remainingCredits;
+        const remainingCredits = rawRemainingCredits === null || rawRemainingCredits === undefined || rawRemainingCredits === ""
+          ? Number.NaN
+          : Number(rawRemainingCredits);
         if (!Number.isInteger(remainingCredits) || remainingCredits < 0) {
           throw Object.assign(new Error("invalid credits"), { code: "FLOW_CREDIT_UNAVAILABLE" });
         }
@@ -106,6 +126,10 @@ export function createFlowAccountStatusService({
             sessionState: "authenticated",
             accountIdentifier: selected.account.email || selected.account.displayName || selected.account.label || "Google Flow account",
             remainingCredits,
+            subscriptionCredits: creditStatus.subscriptionCredits,
+            userPaygateTier: creditStatus.userPaygateTier,
+            sku: creditStatus.sku,
+            serviceTier: creditStatus.serviceTier,
           }, checkedAt, "live"),
           bindingKey,
           accountIdentity: selected.identity,
@@ -166,10 +190,23 @@ export function createFlowAccountStatusService({
       return result;
     } catch (error) {
       if (failClosed) throw creditError(error);
+      const lastKnown = cache.get(connection.bindingKey);
+      const connectionIdentifier = safeIdentifier(connection.accountIdentifier);
+      const sameAccount = lastKnown
+        && (!expectedIdentity || lastKnown.accountIdentity === expectedIdentity)
+        && (!connectionIdentifier || lastKnown.publicStatus.accountIdentifier === connectionIdentifier);
+      if (sameAccount && Number.isInteger(lastKnown.publicStatus.remainingCredits)) {
+        return { ...lastKnown.publicStatus, freshness: "cached" };
+      }
       return safeStatus({
+        ...connection,
         connected: true,
         authenticated: true,
         sessionState: "authenticated",
+        // Credit lookup is independent from authentication. Keep the bound account identity
+        // when credits are temporarily unavailable so the Sidebar cannot report Offline for
+        // a session that the Bridge has already authenticated successfully.
+        accountIdentifier: connection.accountIdentifier || "Google Flow account",
       }, now(), "unavailable");
     }
   }
@@ -177,8 +214,12 @@ export function createFlowAccountStatusService({
   return {
     get,
     invalidate(bindingKey = "") {
-      if (bindingKey) cache.delete(bindingKey);
-      else cache.clear();
+      if (bindingKey) {
+        const entry = cache.get(bindingKey);
+        if (entry) cache.set(bindingKey, { ...entry, expiresAt: 0 });
+        return;
+      }
+      for (const [key, entry] of cache) cache.set(key, { ...entry, expiresAt: 0 });
     },
   };
 }

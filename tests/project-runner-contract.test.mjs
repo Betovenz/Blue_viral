@@ -107,7 +107,7 @@ test("custom mood becomes the actual central direction", () => {
 
 test("Dashboard runner uses direct Flow media calls and cannot reach removed UI automation", () => {
   const runner = fs.readFileSync(new URL("../bridge/project-runner.mjs", import.meta.url), "utf8");
-  const extension = fs.readFileSync(new URL("../extension/src/background.js", import.meta.url), "utf8");
+  const extension = fs.readFileSync(new URL("../Main Extension/src/background.js", import.meta.url), "utf8");
   assert.match(runner, /mediaType:\s*"image"/);
   assert.match(runner, /mediaType:\s*"video"/);
   assert.match(runner, /startImageMediaId:\s*image\.mediaId/);
@@ -116,24 +116,26 @@ test("Dashboard runner uses direct Flow media calls and cannot reach removed UI 
 });
 
 test("Extension advertises harvestLabs and has MV3 scripting permission for captcha minting", () => {
-  const manifest = JSON.parse(fs.readFileSync(new URL("../extension/manifest.json", import.meta.url), "utf8"));
-  const protocol = fs.readFileSync(new URL("../extension/src/lib/protocol.js", import.meta.url), "utf8");
-  const extension = fs.readFileSync(new URL("../extension/src/background.js", import.meta.url), "utf8");
+  const manifest = JSON.parse(fs.readFileSync(new URL("../Main Extension/manifest.json", import.meta.url), "utf8"));
+  const protocol = fs.readFileSync(new URL("../Main Extension/src/lib/protocol.js", import.meta.url), "utf8");
+  const extension = fs.readFileSync(new URL("../Main Extension/src/background.js", import.meta.url), "utf8");
   const registry = fs.readFileSync(new URL("../bridge/extension-registry.mjs", import.meta.url), "utf8");
   const server = fs.readFileSync(new URL("../bridge/server.mjs", import.meta.url), "utf8");
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "0.15.0");
+  assert.equal(manifest.version, "0.15.3");
   assert.equal(manifest.name, "Blue Viral Main Extension");
   assert.equal(manifest.action.default_title, "Blue Viral Main Extension");
   for (const size of [16, 32, 48, 128]) {
     assert.equal(manifest.icons[String(size)], `icons/blue-viral-${size}.png`);
-    assert.equal(fs.existsSync(new URL(`../extension/icons/blue-viral-${size}.png`, import.meta.url)), true);
+    assert.equal(fs.existsSync(new URL(`../Main Extension/icons/blue-viral-${size}.png`, import.meta.url)), true);
   }
   assert.ok(manifest.permissions.includes("scripting"));
   assert.match(protocol, /PROTOCOL_VERSION\s*=\s*4/);
   assert.match(protocol, /HARVEST_LABS:\s*"harvestLabs"/);
   assert.doesNotMatch(`${protocol}\n${extension}\n${server}`, /openProviderTab|OPEN_PROVIDER_TAB/);
-  assert.match(registry, /EXPECTED_EXTENSION_VERSION\s*=\s*"0\.15\.0"/);
+  assert.match(registry, /EXPECTED_EXTENSION_VERSION\s*=\s*"0\.15\.3"/);
+  const localBridge = fs.readFileSync(new URL("../lib/client/local-bridge.ts", import.meta.url), "utf8");
+  assert.match(localBridge, /BLUE_VIRAL_EXTENSION_VERSION\s*=\s*"0\.15\.3"/);
   assert.match(registry, /EXTENSION_PROTOCOL_VERSION\s*=\s*4/);
   assert.match(server, /v:\s*EXTENSION_PROTOCOL_VERSION/);
   assert.doesNotMatch(server, /v:\s*2\b/);
@@ -192,9 +194,24 @@ test("preflight uses the exact capability gate before Dashboard queue claim", ()
   assert.match(server, /contract\.videoPromptMode === "api-assisted"/);
   assert.match(server, /assertStoryboardVideoCompatibility\(video\)/);
   assert.match(server, /probe:\s*\(account\) => probeFlowSession\(account\)/);
+  assert.match(server, /requireCredits:\s*creditRequired/);
+  assert.match(server, /failClosed:\s*creditRequired/);
+  assert.match(dashboard, /creditRequired:\s*preflight\.data\?\.video\?\.creditRequired/);
   assert.match(server, /code:\s*error\?\.code \|\| "RUNNER_PREFLIGHT_FAILED"/);
   assert.match(server, /action:\s*error\?\.action \|\| "reconnect_flow"/);
   assert.ok(preflightIndex >= 0 && claimIndex > preflightIndex, "Dashboard must preflight before queue claim");
+});
+
+test("free low-priority Flow models bypass only the positive-credit gate", () => {
+  const models = fs.readFileSync(new URL("../lib/pipeline/video-models.js", import.meta.url), "utf8");
+  const queue = fs.readFileSync(new URL("../lib/data/queue.ts", import.meta.url), "utf8");
+  const server = fs.readFileSync(new URL("../bridge/server.mjs", import.meta.url), "utf8");
+  assert.match(models, /export function isCreditFreeFlowVideoModel/);
+  assert.match(models, /VEO_8S_LOW_PRIORITY/);
+  assert.match(models, /VEO_R2V_LOW_PRIORITY/);
+  assert.match(queue, /creditRequired:\s*!isCreditFreeFlowVideoModel\(video\.videoModel\)/);
+  assert.match(queue, /creditRequired:\s*contracts\.some/);
+  assert.match(server, /input\.creditRequired !== false \|\| !isCreditFreeFlowVideoModel\(input\.videoModel\)/);
 });
 
 test("Google Flow Run claims every queued Flow Project and starts concurrent runners, staggered to avoid Google's bot detection", () => {
@@ -309,23 +326,39 @@ test("finalize accepts playable actual durations and persists actual merge truth
   assert.match(execution, /sceneVideoMediaIds/);
 });
 
-test("TikTok Web publishing pins an account, keeps baskets disabled, and supports disclosure plus live logs", () => {
-  const manifest = JSON.parse(fs.readFileSync(new URL("../extension/manifest.json", import.meta.url), "utf8"));
-  const protocol = fs.readFileSync(new URL("../extension/src/lib/protocol.js", import.meta.url), "utf8");
-  const background = fs.readFileSync(new URL("../extension/src/background.js", import.meta.url), "utf8");
-  const publisher = fs.readFileSync(new URL("../extension/src/content/tiktok-publisher.js", import.meta.url), "utf8");
+test("Main and Support Extensions both publish TikTok while Flow remains Main-only", () => {
+  const mainManifest = JSON.parse(fs.readFileSync(new URL("../Main Extension/manifest.json", import.meta.url), "utf8"));
+  const manifest = JSON.parse(fs.readFileSync(new URL("../Support Extension/manifest.json", import.meta.url), "utf8"));
+  const mainProtocol = fs.readFileSync(new URL("../Main Extension/src/lib/protocol.js", import.meta.url), "utf8");
+  const mainBackground = fs.readFileSync(new URL("../Main Extension/src/background.js", import.meta.url), "utf8");
+  const protocol = fs.readFileSync(new URL("../Support Extension/src/lib/protocol.js", import.meta.url), "utf8");
+  const background = fs.readFileSync(new URL("../Support Extension/src/background.js", import.meta.url), "utf8");
+  const publisher = fs.readFileSync(new URL("../Support Extension/src/content/tiktok-publisher.js", import.meta.url), "utf8");
   const server = fs.readFileSync(new URL("../bridge/server.mjs", import.meta.url), "utf8");
+  const portableBuild = fs.readFileSync(new URL("../scripts/build-portable.ps1", import.meta.url), "utf8");
+  const mainTikTokScripts = mainManifest.content_scripts.filter((row) => row.matches.some((match) => match.includes("tiktok.com")));
   const tiktokScripts = manifest.content_scripts.filter((row) => row.matches.some((match) => match.includes("tiktok.com")));
-  assert.equal(manifest.version, "0.15.0");
+  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.name, "Blue Viral Support Extension");
+  assert.equal(mainManifest.host_permissions.some((value) => value.includes("tiktok.com")), true);
+  assert.ok(mainTikTokScripts.some((row) => row.js.includes("src/content/tiktok-publisher.js")));
   assert.ok(tiktokScripts.some((row) => row.js.includes("src/content/tiktok-publisher.js")));
+  assert.match(portableBuild, /"Main Extension"/);
+  assert.match(portableBuild, /"Support Extension"/);
   assert.match(protocol, /PUBLISH_TIKTOK:\s*"publishTikTok"/);
   assert.match(protocol, /SCAN_TIKTOK_PROFILE:\s*"scanTikTokProfile"/);
+  assert.match(mainProtocol, /PUBLISH_TIKTOK:\s*"publishTikTok"/);
+  assert.match(mainProtocol, /SCAN_TIKTOK_PROFILE:\s*"scanTikTokProfile"/);
+  assert.match(mainBackground, /action === ACTION\.PUBLISH_TIKTOK/);
+  assert.match(mainBackground, /action === ACTION\.SCAN_TIKTOK_PROFILE/);
   assert.match(background, /action === ACTION\.PUBLISH_TIKTOK/);
   assert.match(background, /action === ACTION\.SCAN_TIKTOK_PROFILE/);
   assert.match(server, /\/api\/tiktok\/post-web\/publish/);
   assert.match(server, /\/api\/tiktok\/accounts/);
   assert.match(server, /\/api\/tiktok\/post-web\/logs/);
-  assert.match(server, /resolveExtension\(installId\)/);
+  assert.match(server, /tikTokRoleForInstallId/);
+  assert.match(server, /profileSupportsTikTok/);
+  assert.match(server, /Main is intentionally preferred/);
   assert.match(server, /TikTok account mismatch/);
   assert.match(server, /basketDisabled:\s*true/);
   assert.match(server, /liveProviderLoginState\("tiktok"/);
@@ -343,10 +376,10 @@ test("TikTok Web publishing pins an account, keeps baskets disabled, and support
 });
 
 test("Grok Mode ports Imagine image-to-video through the locked Extension profile", () => {
-  const manifest = JSON.parse(fs.readFileSync(new URL("../extension/manifest.json", import.meta.url), "utf8"));
-  const protocol = fs.readFileSync(new URL("../extension/src/lib/protocol.js", import.meta.url), "utf8");
-  const background = fs.readFileSync(new URL("../extension/src/background.js", import.meta.url), "utf8");
-  const generator = fs.readFileSync(new URL("../extension/src/content/grok-generator.js", import.meta.url), "utf8");
+  const manifest = JSON.parse(fs.readFileSync(new URL("../Main Extension/manifest.json", import.meta.url), "utf8"));
+  const protocol = fs.readFileSync(new URL("../Main Extension/src/lib/protocol.js", import.meta.url), "utf8");
+  const background = fs.readFileSync(new URL("../Main Extension/src/background.js", import.meta.url), "utf8");
+  const generator = fs.readFileSync(new URL("../Main Extension/src/content/grok-generator.js", import.meta.url), "utf8");
   const engine = fs.readFileSync(new URL("../bridge/grok-engine.mjs", import.meta.url), "utf8");
   const runner = fs.readFileSync(new URL("../bridge/project-runner.mjs", import.meta.url), "utf8");
   assert.ok(manifest.permissions.includes("webRequest"));

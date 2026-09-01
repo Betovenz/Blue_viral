@@ -1221,7 +1221,10 @@ function hostPatternMatches(pattern, url) {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
-    void bus.ensure();
+    // Re-run discovery even while connected. Portable instances deliberately move their
+    // Bridge when a port is occupied, and a stored connection can otherwise remain attached
+    // to an older Electron/Portable Bridge forever.
+    void bus.refreshTarget();
     if (bus.connected) sendHeartbeat();
   }
 });
@@ -1249,7 +1252,7 @@ chrome.runtime.onInstalled.addListener(() => {
   void bus.ensure();
 });
 
-chrome.runtime.onStartup.addListener(() => void bus.ensure());
+chrome.runtime.onStartup.addListener(() => void bus.refreshTarget());
 
 void chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
 void setConnected(false);

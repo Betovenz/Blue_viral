@@ -76,7 +76,9 @@ export function FlowAccountSidebarStatus() {
       >
         <span className="sidebar-status-dot" aria-hidden="true" />
         <div className="sidebar-status-col">
-          <strong><GoogleGIcon />Google Flow{flowStatus.remainingCredits !== null ? ` (คงเหลือ : ${flowStatus.remainingCredits} credit)` : ""}</strong>
+          <strong><GoogleGIcon />Google Flow{flowStatus.authenticated
+            ? ` (คงเหลือ : ${flowStatus.remainingCredits ?? "กำลังตรวจสอบ"} credit)`
+            : ""}</strong>
           <span title={flow.account}>{flow.account}</span>
         </div>
         {flow.canConnect ? (

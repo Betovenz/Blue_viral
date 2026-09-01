@@ -5,8 +5,8 @@ const GROK_ENABLED = false;
 
 const LABELS = {
   google_flow: "Google Flow",
-  ...(GROK_ENABLED ? { grok: "Grok" } : {}),
   tiktok: "TikTok",
+  ...(GROK_ENABLED ? { grok: "Grok" } : {}),
 };
 
 const version = document.getElementById("version");

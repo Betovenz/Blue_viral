@@ -13,7 +13,7 @@ import {
   selectFlowAccount,
 } from "./character-flow.mjs";
 import { isAllowedExtensionOrigin } from "./security.mjs";
-import { generateFlowMedia, getFlowCredits, probeFlowSession, cleanError } from "./flow-engine.mjs";
+import { generateFlowMedia, getFlowCreditStatus, probeFlowSession, cleanError } from "./flow-engine.mjs";
 import { projectRunnerStatus, startProjectRunners, stopProjectRunners } from "./project-runner.mjs";
 import { createSerializedFlowExtensionCommand } from "./flow-extension-command-queue.mjs";
 import { ensureRunnerSessionReady } from "./runner-preflight.mjs";
@@ -24,20 +24,31 @@ import { deleteCharacterLog, getCharacterLog, overwriteCharacterLog } from "./ch
 import { deleteFinalVideoLogs, listFinalVideoLogs, migrateGeneratedMediaLayout, reconcileFinalVideoLogs } from "./final-video-log-store.mjs";
 import { assertPromptApiKeyConfigured, deleteApiKey, getApiKeyStatus, saveApiKeys, testApiKey } from "./api-key-store.mjs";
 import { generateTikTokCopy } from "./content-assistant.mjs";
+import { normalizeTikTokPostCopy } from "../lib/data/tiktok-copy-randomizer.mjs";
 import { changePassword as changeAuthPassword, currentUser, destroySession, login as authLogin } from "./auth-store.mjs";
 import { announcements as licenseAnnouncements } from "./license-server-client.mjs";
 import {
   addTikTokPostLog,
+  dedupeTikTokAccounts,
   deleteTikTokAccount,
   listTikTokAccounts,
   listTikTokPostLogs,
   normalizeTikTokAccount,
+  replaceTikTokAccounts,
   saveTikTokAccounts,
 } from "./tiktok-post-store.mjs";
-import { assertStoryboardVideoCompatibility, resolveVideoConfig } from "../lib/pipeline/video-models.js";
+import {
+  claimTikTokPublishJob,
+  completeTikTokPublishJob,
+  failTikTokPublishJob,
+} from "./tiktok-publish-idempotency.mjs";
+import { assertStoryboardVideoCompatibility, isCreditFreeFlowVideoModel, resolveVideoConfig } from "../lib/pipeline/video-models.js";
 import {
   EXTENSION_PROTOCOL_VERSION,
   EXPECTED_EXTENSION_VERSION,
+  EXPECTED_TIKTOK_EXTENSION_VERSION,
+  MAIN_EXTENSION_ROLE,
+  TIKTOK_EXTENSION_ROLE,
   extensionCompatibility,
   extensionProfiles,
   extensionProfilesWithLocation,
@@ -66,6 +77,9 @@ const ALLOWED_ACTIONS = new Set([
 ]);
 const ALLOWED_PROVIDERS = new Set(["google_flow", "grok", "tiktok"]);
 const CONFIGURED_APP_PORT = Number(process.env.BLUE_VIRAL_APP_URL?.match(/:(\d+)$/)?.[1] || process.env.PORT || 3000) || 3000;
+const CONFIGURED_ADB_BRIDGE_PORT = Number(process.env.BLUE_VIRAL_ADB_BRIDGE_PORT || 23480) || 23480;
+const INSTANCE_ID = String(process.env.BLUE_VIRAL_INSTANCE_ID || "development");
+const BRIDGE_STARTED_AT = new Date().toISOString();
 const WEB_ORIGINS = new Set([
   "http://localhost:3000", "http://127.0.0.1:3000",
   `http://localhost:${CONFIGURED_APP_PORT}`, `http://127.0.0.1:${CONFIGURED_APP_PORT}`,
@@ -267,11 +281,14 @@ function bearerToken(request) {
   return header.startsWith("Bearer ") ? header.slice(7).trim() : "";
 }
 
-function extensionUnavailableError() {
-  const compatibility = extensionCompatibility();
+function extensionUnavailableError(role = MAIN_EXTENSION_ROLE) {
+  const compatibility = extensionCompatibility(role);
+  const expectedVersion = role === TIKTOK_EXTENSION_ROLE
+    ? EXPECTED_TIKTOK_EXTENSION_VERSION
+    : EXPECTED_EXTENSION_VERSION;
   const error = new Error(compatibility.profiles.length
-    ? `compatible Extension ${EXPECTED_EXTENSION_VERSION} is not connected`
-    : "extension is not connected");
+    ? `compatible ${role === TIKTOK_EXTENSION_ROLE ? "TikTok Sub " : ""}Extension ${expectedVersion} is not connected`
+    : `${role === TIKTOK_EXTENSION_ROLE ? "Support Extension" : "extension"} is not connected`);
   error.code = "EXTENSION_DISCONNECTED";
   return error;
 }
@@ -293,8 +310,8 @@ function isRecoverableExtensionFailure(error) {
   ].some((value) => message.includes(value));
 }
 
-function dispatchCommand(socket, action, data, timeoutMs) {
-  if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(extensionUnavailableError());
+function dispatchCommand(socket, action, data, timeoutMs, role = MAIN_EXTENSION_ROLE) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(extensionUnavailableError(role));
   const jobId = `job-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   try {
     socket.send(JSON.stringify({
@@ -304,7 +321,7 @@ function dispatchCommand(socket, action, data, timeoutMs) {
       data: { ...data, action },
     }));
   } catch {
-    return Promise.reject(extensionUnavailableError());
+    return Promise.reject(extensionUnavailableError(role));
   }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -322,14 +339,19 @@ async function command(action, data = {}, timeoutMs = 10_000, installId = "", op
   if (["ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider"].includes(action)
     && !ALLOWED_PROVIDERS.has(data.provider)) throw new Error("provider is not allowed");
   const graceMs = Math.max(1, Number(options.reconnectGraceMs || EXTENSION_RECONNECT_GRACE_MS));
+  const isTikTokAction = action === "scanTikTokProfile"
+    || action === "publishTikTok"
+    || (action === "status" && data.provider === "tiktok");
+  const role = isTikTokAction ? tikTokRoleForInstallId(installId) : MAIN_EXTENSION_ROLE;
   const commandData = { ...data };
   delete commandData.__blueViralWake;
-  let selected = resolveExtension(installId);
+  let selected = resolveExtension(installId, { role });
   let wake = null;
   if (!selected) {
     const recovered = await browserProfileWake.wake(action, commandData, installId, {
       timeoutMs: Math.max(graceMs, 18_000),
       signal: options.signal,
+      role,
     });
     selected = recovered;
     wake = recovered.wake;
@@ -339,7 +361,7 @@ async function command(action, data = {}, timeoutMs = 10_000, installId = "", op
       return await dispatchCommand(selected.socket, action, {
         ...commandData,
         ...(wake ? { __blueViralWake: wake } : {}),
-      }, timeoutMs);
+      }, timeoutMs, role);
     } catch (error) {
       const recoverable = isRecoverableExtensionFailure(error);
       if (!recoverable || attempt > 0 || options.signal?.aborted) throw error;
@@ -347,12 +369,13 @@ async function command(action, data = {}, timeoutMs = 10_000, installId = "", op
       const recovered = await browserProfileWake.wake(action, commandData, installId || selected.meta?.installId || "", {
         timeoutMs: Math.max(graceMs, 18_000),
         signal: options.signal,
+        role,
       });
       selected = recovered;
       wake = recovered.wake;
     }
   }
-  throw extensionUnavailableError();
+  throw extensionUnavailableError(role);
 }
 
 // Concurrent queue runners overlap slow Flow HTTP generation/poll work but
@@ -407,8 +430,55 @@ function flowOnboardingExtensionCommand(action, data, timeoutMs, installId = "")
   return command(action, data, timeoutMs, installId);
 }
 
-function activeExtensionInstallId() {
-  return resolveExtension()?.meta?.installId || "";
+function activeExtensionInstallId(role = MAIN_EXTENSION_ROLE) {
+  return resolveExtension("", { role })?.meta?.installId || "";
+}
+
+function profileSupportsTikTok(profile) {
+  return profile?.compatible === true
+    && [MAIN_EXTENSION_ROLE, TIKTOK_EXTENSION_ROLE].includes(profile.extensionRole)
+    && Array.isArray(profile.capabilities)
+    && profile.capabilities.includes("scanTikTokProfile")
+    && profile.capabilities.includes("publishTikTok");
+}
+
+function tikTokExtensionProfiles() {
+  return extensionProfiles().filter(profileSupportsTikTok);
+}
+
+function tikTokRoleForInstallId(installId = "") {
+  const requested = String(installId || "").trim();
+  if (requested) {
+    const profile = extensionProfiles().find((row) => row.installId === requested && profileSupportsTikTok(row));
+    if (profile) return profile.extensionRole;
+  }
+  // Main is intentionally preferred when both Extension types can serve TikTok. Sub remains
+  // available for accounts that live in another Chrome/profile and is selected by installId.
+  if (resolveExtension("", { role: MAIN_EXTENSION_ROLE })) return MAIN_EXTENSION_ROLE;
+  return TIKTOK_EXTENSION_ROLE;
+}
+
+function activeTikTokExtension() {
+  return resolveExtension("", { role: MAIN_EXTENSION_ROLE })
+    || resolveExtension("", { role: TIKTOK_EXTENSION_ROLE });
+}
+
+function combinedTikTokCompatibility() {
+  const main = extensionCompatibility(MAIN_EXTENSION_ROLE);
+  const sub = extensionCompatibility(TIKTOK_EXTENSION_ROLE);
+  const active = main.active || sub.active || null;
+  return {
+    ok: Boolean(active),
+    role: active ? tikTokRoleForInstallId(active.installId) : null,
+    expectedVersion: active?.version || null,
+    protocolVersion: EXTENSION_PROTOCOL_VERSION,
+    requiredCapabilities: ["ping", "status", "scanTikTokProfile", "publishTikTok"],
+    active,
+    mismatches: [...main.mismatches, ...sub.mismatches],
+    profiles: tikTokExtensionProfiles(),
+    main,
+    sub,
+  };
 }
 
 function preferredExtensionInstallId(requestedInstallId = "") {
@@ -417,24 +487,45 @@ function preferredExtensionInstallId(requestedInstallId = "") {
   const active = activeExtensionInstallId();
   if (active) return active;
   return extensionProfiles()
-    .filter((profile) => profile.compatible)
+    .filter((profile) => profile.compatible && profile.extensionRole === MAIN_EXTENSION_ROLE)
     .sort((left, right) => String(right.lastSeen || "").localeCompare(String(left.lastSeen || "")))[0]?.installId || "";
 }
 
 function tikTokAccountPayload() {
-  const profiles = extensionProfiles();
+  const profiles = tikTokExtensionProfiles();
   const profileByInstallId = new Map(profiles.map((profile) => [profile.installId, profile]));
-  const accounts = listTikTokAccounts().map((account) => {
+  const enriched = listTikTokAccounts().map((account) => {
     const profile = profileByInstallId.get(account.installId);
     return {
       ...account,
+      extensionRole: profile?.extensionRole || account.extensionRole || "",
       profileLabel: profile?.profileLabel || account.profileLabel,
       connected: Boolean(profile?.connected && profile?.compatible),
       loginState: profile?.connected ? account.loginState : "offline",
       extensionVersion: profile?.version || null,
     };
   });
+  const deduped = dedupeTikTokAccounts(enriched);
+  // Persist the same winner shown in the UI so a stale Sub row cannot later reclaim a Queue.
+  replaceTikTokAccounts(deduped);
+  const accounts = deduped.map((account) => {
+    const profile = profileByInstallId.get(account.installId);
+    return { ...account, extensionVersion: profile?.version || null };
+  });
   return { accounts, profiles };
+}
+
+function newestSavedTikTokAccount(account) {
+  const uniqueId = String(account?.uniqueId || "").replace(/^@/, "").trim().toLocaleLowerCase();
+  if (!uniqueId) return account;
+  const profiles = new Map(tikTokExtensionProfiles().map((profile) => [profile.installId, profile]));
+  return dedupeTikTokAccounts(listTikTokAccounts().map((candidate) => ({
+    ...candidate,
+    extensionRole: profiles.get(candidate.installId)?.extensionRole || candidate.extensionRole || "",
+  }))).find((candidate) =>
+    candidate.uniqueId.toLocaleLowerCase() === uniqueId
+    && profiles.get(candidate.installId)?.connected
+    && profiles.get(candidate.installId)?.compatible) || account;
 }
 
 async function scanTikTokAccount(requestedInstallId, { interactive = true } = {}) {
@@ -442,14 +533,16 @@ async function scanTikTokAccount(requestedInstallId, { interactive = true } = {}
   // storage is reset, so the id on file can be dead while its Chrome profile is open and fine.
   // Resolve to the Extension that is actually live in the same browser profile, and retire the
   // dead row so the account card stops showing a permanently "offline" profile.
-  const installId = browserProfileWake.liveInstallId(requestedInstallId) || requestedInstallId;
-  const known = extensionProfiles().find((profile) => profile.installId === installId);
+  const requestedRole = tikTokRoleForInstallId(requestedInstallId);
+  const installId = browserProfileWake.liveInstallId(requestedInstallId, requestedRole) || requestedInstallId;
+  const known = extensionProfiles().find((profile) => profile.installId === installId && profileSupportsTikTok(profile));
   if (!known?.compatible) throw new Error("Selected TikTok Extension/Profile is not available");
   const result = await command("scanTikTokProfile", { interactive, cleanupAfterSuccess: true }, 45_000, installId, { reconnectGraceMs: 18_000 });
-  const selected = resolveExtension(installId);
+  const selected = resolveExtension(installId, { role: known.extensionRole });
   const account = normalizeTikTokAccount({
     ...result,
     installId,
+    extensionRole: known.extensionRole,
     profileLabel: selected?.meta?.profileLabel || known.profileLabel,
     connected: true,
   });
@@ -461,6 +554,9 @@ async function scanTikTokAccount(requestedInstallId, { interactive = true } = {}
     try { deleteTikTokAccount({ installId: requestedInstallId }); } catch {}
   }
   if (!account) throw new Error("Selected TikTok profile returned an invalid identity");
+  // Refresh stored connection flags before scoring a duplicate. A disconnected historical
+  // Main row must not hide a live Sub account; when both are live, Main still wins.
+  tikTokAccountPayload();
   saveTikTokAccounts([account]);
   return account;
 }
@@ -469,7 +565,7 @@ async function scanAllTikTokAccounts() {
   // Only profiles whose Extension is connected right now. Retired installIds (one per past
   // Extension re-install, all pointing at the same Chrome profile) can never answer, and
   // scanning them made every refresh burn a full wake timeout per dead id.
-  const profiles = extensionProfiles().filter((profile) => profile.compatible && profile.connected);
+  const profiles = tikTokExtensionProfiles().filter((profile) => profile.connected);
   const accounts = [];
   const errors = [];
   for (const profile of profiles) {
@@ -486,7 +582,7 @@ async function scanAllTikTokAccounts() {
   return { ...tikTokAccountPayload(), errors };
 }
 
-async function liveProviderLoginState(provider, installId = activeExtensionInstallId()) {
+async function liveProviderLoginState(provider, installId = provider === "tiktok" ? activeTikTokExtension()?.meta?.installId || "" : activeExtensionInstallId()) {
   if (!installId) return "offline";
   try {
     const result = await command("status", { provider }, 5_000, installId, { reconnectGraceMs: 18_000 });
@@ -596,11 +692,17 @@ const flowAccountStatus = createFlowAccountStatusService({
     if (flow.authenticated !== true) {
       return { connected: true, authenticated: false, sessionState: flow.sessionState || "login_required" };
     }
-    return { connected: true, authenticated: true, sessionState: "authenticated", bindingKey: extensionInstallId };
+    return {
+      connected: true,
+      authenticated: true,
+      sessionState: "authenticated",
+      bindingKey: extensionInstallId,
+      accountIdentifier: flow.accountIdentifier || null,
+    };
   },
   resolveAccount: async (extensionInstallId) => (await selectFlowAccount({ extensionInstallId, advanceCursor: false })).account,
   refreshAccount: (extensionInstallId) => connectCurrentFlowAccount(extensionInstallId),
-  lookupCredits: (account) => getFlowCredits(account),
+  lookupCredits: (account) => getFlowCreditStatus(account),
 });
 
 async function selectRunnerFlowAccount(pinnedInstallId = "", signal) {
@@ -666,8 +768,16 @@ const server = http.createServer(async (request, response) => {
       queueRunnerBatchVersion: QUEUE_RUNNER_BATCH_VERSION,
       status: "ok",
       port: activePort,
+      appPort: CONFIGURED_APP_PORT,
+      adbPort: CONFIGURED_ADB_BRIDGE_PORT,
+      instanceId: INSTANCE_ID,
+      startedAt: BRIDGE_STARTED_AT,
       extensionConnected: extensionCompatibility().ok,
       extensionVersion: EXPECTED_EXTENSION_VERSION,
+      extensionVersions: {
+        main: EXPECTED_EXTENSION_VERSION,
+        tiktok: EXPECTED_TIKTOK_EXTENSION_VERSION,
+      },
     }, origin);
   }
   if (request.method === "GET" && url.pathname === "/api/final-video-logs") {
@@ -857,6 +967,7 @@ const server = http.createServer(async (request, response) => {
   }
   if (request.method === "GET" && url.pathname === "/api/extension/status") {
     const compatibility = extensionCompatibility();
+    const tiktokCompatibility = combinedTikTokCompatibility();
     const bridgeConnected = compatibility.ok;
     const flow = await currentFlowStatus(bridgeConnected, activeExtensionInstallId());
     return json(response, 200, {
@@ -868,6 +979,7 @@ const server = http.createServer(async (request, response) => {
       status: lastStatus,
       runners: projectRunnerStatus(),
       compatibility,
+      tiktokCompatibility,
       profiles: extensionProfiles(),
     }, origin);
   }
@@ -882,9 +994,9 @@ const server = http.createServer(async (request, response) => {
   }
   if (request.method === "GET" && url.pathname === "/api/tiktok/post-web/status") {
     if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
-    const compatibility = extensionCompatibility();
+    const compatibility = combinedTikTokCompatibility();
     const loginState = compatibility.ok
-      ? await liveProviderLoginState("tiktok", activeExtensionInstallId())
+      ? await liveProviderLoginState("tiktok", compatibility.active?.installId || "")
       : "offline";
     return json(response, 200, {
       ok: true,
@@ -995,8 +1107,22 @@ const server = http.createServer(async (request, response) => {
   }
   if (request.method === "POST" && url.pathname === "/api/tiktok/post-web/publish") {
     if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    let publishClaim = null;
     try {
       const input = await body(request);
+      publishClaim = claimTikTokPublishJob(input.jobId);
+      if (publishClaim.status === "completed") {
+        addTikTokPostLog("warn", "queue.duplicate", "Suppressed a duplicate TikTok publish request that already completed", {
+          jobId: input.jobId,
+        });
+        return json(response, 200, { ok: true, data: publishClaim.result, duplicateSuppressed: true }, origin);
+      }
+      if (publishClaim.status === "running") {
+        addTikTokPostLog("warn", "queue.duplicate", "Suppressed a simultaneous duplicate TikTok publish request", {
+          jobId: input.jobId,
+        });
+        return json(response, 409, { ok: false, error: "TikTok job is already publishing; duplicate request was blocked" }, origin);
+      }
       const finalize = String(input.finalize || "prepare");
       if (!["prepare", "post", "schedule"].includes(finalize)) throw new Error("invalid TikTok finalize mode");
       const mediaUrl = new URL(String(input.mediaUrl || ""));
@@ -1005,11 +1131,17 @@ const server = http.createServer(async (request, response) => {
         && mediaUrl.pathname.startsWith("/media/"))) {
         throw new Error("TikTok media must come from the active local Bridge");
       }
-      const caption = String(input.caption || "").trim();
-      if (caption.length > 2_200) throw new Error("TikTok caption is longer than 2,200 characters");
-      const hashtags = Array.isArray(input.hashtags)
-        ? input.hashtags.map((value) => String(value).replace(/^#/, "").trim()).filter(Boolean).slice(0, 5)
-        : [];
+      const postCopy = normalizeTikTokPostCopy(input.caption, input.hashtags, 5);
+      // Send one already-composed string and no second hashtag payload. This is also
+      // compatible with older loaded Extension contexts that concatenate both fields.
+      const caption = postCopy.submittedCaption;
+      const hashtags = [];
+      const captionHashtags = caption.match(/#[^\s#]+/gu) || [];
+      // normalizeTikTokPostCopy already trims to five unique tags. Refuse to dispatch rather
+      // than let a caption nobody approved reach TikTok if that ever stops holding.
+      if (captionHashtags.length > 5) {
+        throw new Error(`TikTok caption carries ${captionHashtags.length} hashtags; the limit is 5`);
+      }
       const scheduleAt = String(input.scheduleAt || "");
       if (finalize === "schedule") {
         const time = Date.parse(scheduleAt);
@@ -1017,10 +1149,37 @@ const server = http.createServer(async (request, response) => {
           throw new Error("TikTok schedule must be 20 minutes to 10 days from now");
         }
       }
-      const account = normalizeTikTokAccount(input.account);
-      if (!account) throw new Error("Select a TikTok account before running the Queue");
-      const installId = browserProfileWake.liveInstallId(account.installId) || account.installId;
-      const knownProfile = extensionProfiles().find((profile) => profile.installId === installId);
+      const queuedAccount = normalizeTikTokAccount(input.account);
+      if (!queuedAccount) throw new Error("Select a TikTok account before running the Queue");
+      // Summarise the exact caption BEFORE any browser profile is woken, so the log shows what
+      // this run will post even when waking, the account scan, or the Extension itself fails.
+      addTikTokPostLog(
+        "info",
+        "queue.caption",
+        `Caption ที่จะโพสต์ (${captionHashtags.length}/5 Hashtags): ${caption}`,
+        {
+          jobId: input.jobId,
+          account: queuedAccount.uniqueId ? `@${queuedAccount.uniqueId}` : queuedAccount.profileLabel,
+          caption,
+          hashtags: captionHashtags.join(" "),
+          hashtagCount: captionHashtags.length,
+        },
+      );
+      // Queue rows can survive an Extension reload and still contain its retired installId.
+      // Follow the latest connected cache row for the same TikTok handle before resolving the
+      // browser profile. This preserves the account lock while avoiding a dead Extension id.
+      const account = newestSavedTikTokAccount(queuedAccount);
+      const accountRole = tikTokRoleForInstallId(account.installId);
+      const installId = browserProfileWake.liveInstallId(account.installId, accountRole) || account.installId;
+      if (account.installId !== queuedAccount.installId) {
+        addTikTokPostLog("info", "queue.remap", "Using the latest Extension profile for the locked TikTok account", {
+          jobId: input.jobId,
+          from: queuedAccount.installId,
+          to: account.installId,
+          account: account.uniqueId ? `@${account.uniqueId}` : account.profileLabel,
+        });
+      }
+      const knownProfile = extensionProfiles().find((profile) => profile.installId === installId && profileSupportsTikTok(profile));
       if (!knownProfile?.compatible) throw new Error(`Selected TikTok profile is not available (${account.profileLabel})`);
       const liveAccount = await scanTikTokAccount(installId, { interactive: true });
       // Only a POSITIVE mismatch blocks the run: the live profile reports a different handle,
@@ -1074,8 +1233,20 @@ const server = http.createServer(async (request, response) => {
         steps: Array.isArray(data?.steps) ? data.steps.join(", ") : "",
         note: data?.note,
       });
+      try {
+        completeTikTokPublishJob(publishClaim, data);
+      } catch (completionError) {
+        // The clip has already been posted. Keep the running marker as a safety
+        // barrier and still return success; releasing it here could repost on retry.
+        addTikTokPostLog("error", "queue.idempotency", "TikTok completed but its idempotency result could not be saved; duplicate retries remain blocked", {
+          jobId: input.jobId,
+          error: cleanError(completionError),
+        });
+        publishClaim = null;
+      }
       return json(response, 200, { ok: true, data }, origin);
     } catch (error) {
+      failTikTokPublishJob(publishClaim);
       addTikTokPostLog("error", "queue.failed", "TikTok job failed", { error: cleanError(error) });
       return json(response, 409, { ok: false, error: cleanError(error) }, origin);
     }
@@ -1146,7 +1317,10 @@ const server = http.createServer(async (request, response) => {
     if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
     try {
       const input = await body(request);
-      return json(response, 200, { ok: true, data: await command(input.action, input) }, origin);
+      return json(response, 200, {
+        ok: true,
+        data: await command(input.action, input, 10_000, String(input.installId || "")),
+      }, origin);
     } catch (error) {
       return json(response, 400, { ok: false, error: error instanceof Error ? error.message : "command failed" }, origin);
     }
@@ -1213,7 +1387,8 @@ const server = http.createServer(async (request, response) => {
           video: contract,
         } }, origin);
       }
-      const video = resolveVideoConfig(contract);
+      const creditRequired = contract.creditRequired !== false;
+      const video = { ...resolveVideoConfig(contract), creditRequired };
       assertStoryboardVideoCompatibility(video);
       const readiness = await ensureRunnerSessionReady({
         installId,
@@ -1224,9 +1399,10 @@ const server = http.createServer(async (request, response) => {
           return connectCurrentFlowAccount(installId);
         },
         probe: (account) => probeFlowSession(account),
+        requireCredits: creditRequired,
         credits: (account) => flowAccountStatus.get({
           force: true,
-          failClosed: true,
+          failClosed: creditRequired,
           expectedBindingKey: installId,
           expectedAccountIdentity: account.id || account.email,
         }),
@@ -1238,9 +1414,10 @@ const server = http.createServer(async (request, response) => {
         refreshed: readiness.refreshed,
         flow: readiness.flow,
         credits: {
-          remainingCredits: readiness.creditStatus.remainingCredits,
-          checkedAt: readiness.creditStatus.checkedAt,
-          freshness: readiness.creditStatus.freshness,
+          required: creditRequired,
+          remainingCredits: readiness.creditStatus?.remainingCredits ?? null,
+          checkedAt: readiness.creditStatus?.checkedAt ?? null,
+          freshness: readiness.creditStatus?.freshness ?? "unavailable",
         },
         profile: { installId: account.installId, label: compatibility.active?.profileLabel || "Flow profile" },
         protocolVersion: EXTENSION_PROTOCOL_VERSION,
@@ -1299,9 +1476,10 @@ const server = http.createServer(async (request, response) => {
       }
       const pinnedAccount = await selectRunnerFlowAccount();
       const pinnedInstallId = pinnedAccount.installId;
+      const creditRequired = input.creditRequired !== false || !isCreditFreeFlowVideoModel(input.videoModel);
       await flowAccountStatus.get({
         force: true,
-        failClosed: true,
+        failClosed: creditRequired,
         expectedBindingKey: pinnedInstallId,
         expectedAccountIdentity: pinnedAccount.id || pinnedAccount.email,
       });
@@ -1424,7 +1602,7 @@ wss.on("connection", (socket) => {
         socket.blueViralInfo = message.data || null;
         const meta = registerExtension(socket, socket.blueViralInfo);
         browserProfileWake.rememberConnected(meta);
-        if (meta.compatible) {
+        if (meta.compatible && meta.extensionRole === MAIN_EXTENSION_ROLE) {
           extensionInfo = socket.blueViralInfo;
           lastStatus = socket.blueViralStatus || null;
         }
@@ -1448,7 +1626,7 @@ wss.on("connection", (socket) => {
       if (message.type === "ext.status") {
         touchExtension(socket);
         socket.blueViralStatus = message.data || null;
-        if (resolveExtension()?.socket === socket) lastStatus = socket.blueViralStatus;
+        if (resolveExtension("", { role: MAIN_EXTENSION_ROLE })?.socket === socket) lastStatus = socket.blueViralStatus;
       }
       if (message.jobId && pending.has(message.jobId) && ["ext.result", "ext.error"].includes(message.type)) {
         const job = pending.get(message.jobId);
@@ -1481,7 +1659,7 @@ wss.on("connection", (socket) => {
       error.code = "EXTENSION_DISCONNECTED";
       job.reject(error);
     }
-    const replacement = resolveExtension();
+    const replacement = resolveExtension("", { role: MAIN_EXTENSION_ROLE });
     extensionInfo = replacement?.socket?.blueViralInfo || null;
     lastStatus = replacement?.socket?.blueViralStatus || null;
   });

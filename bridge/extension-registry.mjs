@@ -3,10 +3,32 @@ import os from "node:os";
 import path from "node:path";
 
 export const EXTENSION_PROTOCOL_VERSION = 4;
-export const EXPECTED_EXTENSION_VERSION = "0.15.0";
+export const MAIN_EXTENSION_ROLE = "main";
+export const TIKTOK_EXTENSION_ROLE = "tiktok";
+export const EXPECTED_EXTENSION_VERSION = "0.15.3";
+export const EXPECTED_TIKTOK_EXTENSION_VERSION = "0.1.0";
 export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
-  "ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok", "scanTikTokProfile", "publishTikTok",
+  "ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok",
+  "scanTikTokProfile", "publishTikTok",
 ]);
+export const REQUIRED_TIKTOK_CAPABILITIES = Object.freeze([
+  "ping", "status", "scanTikTokProfile", "publishTikTok",
+]);
+
+export function extensionContract(role = MAIN_EXTENSION_ROLE) {
+  if (role === TIKTOK_EXTENSION_ROLE) return {
+    role,
+    version: EXPECTED_TIKTOK_EXTENSION_VERSION,
+    capabilities: REQUIRED_TIKTOK_CAPABILITIES,
+    label: "Support Extension",
+  };
+  return {
+    role: MAIN_EXTENSION_ROLE,
+    version: EXPECTED_EXTENSION_VERSION,
+    capabilities: REQUIRED_FLOW_CAPABILITIES,
+    label: "Main Extension",
+  };
+}
 
 const PROFILE_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 const MAX_PROFILE_ROWS = 12;
@@ -121,11 +143,15 @@ export function evaluateExtensionHello(hello = {}) {
   for (const capability of stringCapabilities) counts.set(capability, (counts.get(capability) || 0) + 1);
   const duplicateCapabilities = [...counts.entries()].filter(([, count]) => count > 1).map(([value]) => value).sort();
   const capabilities = [...counts.keys()].sort();
-  const missingCapabilities = REQUIRED_FLOW_CAPABILITIES.filter((value) => !capabilities.includes(value));
-  const unexpectedCapabilities = capabilities.filter((value) => !REQUIRED_FLOW_CAPABILITIES.includes(value));
+  const extensionRole = String(hello.extensionRole || MAIN_EXTENSION_ROLE).trim().toLowerCase();
+  const knownRole = [MAIN_EXTENSION_ROLE, TIKTOK_EXTENSION_ROLE].includes(extensionRole);
+  const contract = extensionContract(extensionRole);
+  const missingCapabilities = contract.capabilities.filter((value) => !capabilities.includes(value));
+  const unexpectedCapabilities = capabilities.filter((value) => !contract.capabilities.includes(value));
   const errors = [];
   if (!installId) errors.push("missing installId");
-  if (version !== EXPECTED_EXTENSION_VERSION) errors.push(`extension ${version || "unknown"} != ${EXPECTED_EXTENSION_VERSION}`);
+  if (!knownRole) errors.push(`unsupported extension role: ${extensionRole || "unknown"}`);
+  if (version !== contract.version) errors.push(`${contract.label} ${version || "unknown"} != ${contract.version}`);
   if (protocolVersion !== EXTENSION_PROTOCOL_VERSION) errors.push(`protocol ${protocolVersion || "unknown"} != ${EXTENSION_PROTOCOL_VERSION}`);
   if (malformedCapabilities) errors.push("malformed capabilities");
   if (missingCapabilities.length) errors.push(`missing capabilities: ${missingCapabilities.join(", ")}`);
@@ -134,7 +160,8 @@ export function evaluateExtensionHello(hello = {}) {
   return {
     installId,
     profileLabel: String(hello.profileLabel || `Chrome ${installId.slice(-4)}`).trim().slice(0, 80),
-    extensionRole: String(hello.extensionRole || "main"),
+    extensionRole,
+    expectedVersion: contract.version,
     version, protocolVersion, capabilities,
     missingCapabilities,
     unexpectedCapabilities,
@@ -162,7 +189,9 @@ export function registerExtension(socket, hello = {}) {
   sockets.set(socket, meta);
   persist(meta);
   for (const waiter of [...waiters]) {
-    if (!meta.compatible || (waiter.installId && waiter.installId !== meta.installId)) continue;
+    if (!meta.compatible
+      || (waiter.installId && waiter.installId !== meta.installId)
+      || (waiter.role && waiter.role !== meta.extensionRole)) continue;
     waiters.delete(waiter);
     clearTimeout(waiter.timer);
     waiter.signal?.removeEventListener("abort", waiter.abort);
@@ -208,9 +237,13 @@ export function markExtensionHeartbeat(socket, direction) {
   return meta;
 }
 
-export function resolveExtension(installId = "") {
+export function resolveExtension(installId = "", options = {}) {
+  const role = String(options.role || MAIN_EXTENSION_ROLE);
   const candidates = [...sockets.entries()]
-    .filter(([socket, meta]) => socket.readyState === 1 && meta.compatible && (!installId || meta.installId === installId))
+    .filter(([socket, meta]) => socket.readyState === 1
+      && meta.compatible
+      && meta.extensionRole === role
+      && (!installId || meta.installId === installId))
     .sort((a, b) => a[1].lastSeen.localeCompare(b[1].lastSeen));
   if (!candidates.length) return null;
   const [socket, meta] = candidates[candidates.length - 1];
@@ -218,13 +251,14 @@ export function resolveExtension(installId = "") {
 }
 
 export function waitForExtension(installId = "", options = {}) {
-  const current = resolveExtension(installId);
+  const role = String(options.role || MAIN_EXTENSION_ROLE);
+  const current = resolveExtension(installId, { role });
   if (current) return Promise.resolve(current);
   const timeoutMs = Math.max(1, Number(options.timeoutMs || 45_000));
   const signal = options.signal;
   if (signal?.aborted) return Promise.reject(Object.assign(new Error("Queue runner stopped"), { code: "ABORT_ERR" }));
   return new Promise((resolve, reject) => {
-    const waiter = { installId, resolve, reject, signal, timer: null, abort: null };
+    const waiter = { installId, role, resolve, reject, signal, timer: null, abort: null };
     waiter.abort = () => {
       waiters.delete(waiter);
       clearTimeout(waiter.timer);
@@ -233,7 +267,8 @@ export function waitForExtension(installId = "", options = {}) {
     waiter.timer = setTimeout(() => {
       waiters.delete(waiter);
       signal?.removeEventListener("abort", waiter.abort);
-      reject(Object.assign(new Error(`compatible Extension ${EXPECTED_EXTENSION_VERSION} did not reconnect within ${timeoutMs}ms`), { code: "EXTENSION_RECONNECT_TIMEOUT" }));
+      const contract = extensionContract(role);
+      reject(Object.assign(new Error(`compatible ${contract.label} ${contract.version} did not reconnect within ${timeoutMs}ms`), { code: "EXTENSION_RECONNECT_TIMEOUT" }));
     }, timeoutMs);
     waiter.timer.unref?.();
     signal?.addEventListener("abort", waiter.abort, { once: true });
@@ -269,9 +304,10 @@ export function extensionProfiles() {
   });
 }
 
-export function extensionCompatibility() {
-  const active = resolveExtension();
-  const profiles = extensionProfiles();
+export function extensionCompatibility(role = MAIN_EXTENSION_ROLE) {
+  const contract = extensionContract(role);
+  const active = resolveExtension("", { role: contract.role });
+  const profiles = extensionProfiles().filter((profile) => profile.extensionRole === contract.role);
   const mismatches = profiles
     .filter((profile) => profile.connected && !profile.compatible)
     .map((profile) => ({
@@ -287,9 +323,10 @@ export function extensionCompatibility() {
     }));
   return {
     ok: Boolean(active),
-    expectedVersion: EXPECTED_EXTENSION_VERSION,
+    role: contract.role,
+    expectedVersion: contract.version,
     protocolVersion: EXTENSION_PROTOCOL_VERSION,
-    requiredCapabilities: REQUIRED_FLOW_CAPABILITIES,
+    requiredCapabilities: contract.capabilities,
     active: active ? { installId: active.meta.installId, profileLabel: active.meta.profileLabel, version: active.meta.version } : null,
     mismatches,
     profiles,
@@ -300,7 +337,8 @@ export function requireExactExtension(compatibility = extensionCompatibility()) 
   if (compatibility.ok) return compatibility;
   const mismatch = compatibility.mismatches?.[0];
   const detail = mismatch?.compatibilityError ? `: ${mismatch.compatibilityError}` : "";
-  const error = new Error(`Reload Blue Viral Extension ${EXPECTED_EXTENSION_VERSION}; exact capabilities are required${detail}`);
+  const contract = extensionContract(compatibility.role);
+  const error = new Error(`Reload Blue Viral ${contract.label} ${contract.version}; exact capabilities are required${detail}`);
   error.code = "EXTENSION_CAPABILITY_MISMATCH";
   throw error;
 }

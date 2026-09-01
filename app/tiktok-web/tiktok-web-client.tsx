@@ -10,7 +10,8 @@ import {
 } from "lucide-react";
 import { localBridgeFetch } from "@/lib/client/local-bridge";
 import { loadPageSettings, overwritePageSettings } from "@/lib/client/page-settings";
-import { normalizeTikTokHashtags, randomTikTokPostCopy } from "@/lib/data/tiktok-copy-randomizer.mjs";
+import { normalizeTikTokHashtags, normalizeTikTokPostCopy, randomTikTokPostCopy } from "@/lib/data/tiktok-copy-randomizer.mjs";
+import { autoplayTikTokCareer, tikTokResultDisplayTitle, tikTokResultSuggestedCaption } from "@/lib/data/tiktok-result-copy.mjs";
 import { AppShell } from "../ui";
 import styles from "./tiktok-web.module.css";
 
@@ -40,6 +41,7 @@ type Clip = {
 
 type TikTokAccount = {
   installId: string;
+  extensionRole?: "main" | "tiktok" | "";
   profileLabel: string;
   uniqueId: string;
   nickname: string;
@@ -67,7 +69,7 @@ type PostJob = {
   account: TikTokAccount | null;
   status: JobStatus;
   error: string;
-  result?: { prepared?: boolean; posted?: boolean; scheduled?: boolean; steps?: string[]; note?: string } | null;
+  result?: { prepared?: boolean; posted?: boolean; scheduled?: boolean; steps?: string[]; submittedCaption?: string; note?: string } | null;
 };
 
 type TikTokStatus = {
@@ -121,11 +123,13 @@ function metadataTags(metadata: ResultMetadata | null | undefined) {
 
 function suggestFromResult(result: ResultRow) {
   const explicitCaption = metadataText(result.metadata, ["tiktokCaption", "socialCaption", "caption", "postCaption"]);
-  const summary = String(result.projectSummary || "").trim();
-  const caption = explicitCaption || summary || result.projectTitle;
+  const autoplayCareer = autoplayTikTokCareer(result);
+  // Auto Play stores a descriptive internal summary for the project runner, but that text is
+  // not public post copy. Its TikTok title and caption are intentionally the career only.
+  const caption = autoplayCareer || explicitCaption || tikTokResultSuggestedCaption(result);
   const explicitTags = metadataTags(result.metadata);
   const careerTag = String(result.projectCareer || "").replace(/[^\p{L}\p{M}\p{N}_]+/gu, "");
-  const titleTag = result.projectTitle.replace(/[^\p{L}\p{M}\p{N}_]+/gu, "").slice(0, 40);
+  const titleTag = tikTokResultDisplayTitle(result).replace(/[^\p{L}\p{M}\p{N}_]+/gu, "").slice(0, 40);
   return {
     caption,
     hashtags: explicitTags.length ? explicitTags : normalizeTikTokHashtags([careerTag, titleTag, "เรื่องราวอาชีพ", "กำลังใจ", "แรงบันดาลใจ"]),
@@ -202,7 +206,8 @@ export default function TikTokWebClient() {
   const [mode, setMode] = useState<PublishMode>("post");
   const [captionMode, setCaptionMode] = useState<CaptionMode>("ai");
   const [editingJobId, setEditingJobId] = useState("");
-  const [editingCopy, setEditingCopy] = useState({ caption: "", hashtags: "" });
+  // One field holds caption and hashtags together, the way it reaches TikTok.
+  const [editingCopy, setEditingCopy] = useState("");
   const [editingTimeId, setEditingTimeId] = useState("");
   const [autoSetSchedule, setAutoSetSchedule] = useState(false);
   const [scheduleAt, setScheduleAt] = useState("");
@@ -330,6 +335,28 @@ export default function TikTokWebClient() {
     if (!hydrated) return;
     localStorage.setItem(JOBS_KEY, JSON.stringify(jobs));
   }, [jobs, hydrated]);
+
+  useEffect(() => {
+    if (!results.length) return;
+    const autoplayByResultId = new Map(results
+      .map((result) => [result.id, autoplayTikTokCareer(result)] as const)
+      .filter((entry): entry is readonly [string, string] => Boolean(entry[1])));
+    if (!autoplayByResultId.size) return;
+    // Migrate Queue rows already saved by an older build so a reload fixes the visible title
+    // and caption instead of requiring the user to delete and add every Final again.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setJobs((current) => {
+      let changed = false;
+      const next = current.map((job) => {
+        const career = job.resultId ? autoplayByResultId.get(job.resultId) : "";
+        if (!career || (job.label === career && job.caption === career)) return job;
+        changed = true;
+        return { ...job, label: career, caption: career };
+      });
+      return changed ? next : current;
+    });
+  }, [results]);
+
   useEffect(() => {
     if (!hydrated) return;
     overwritePageSettings("tiktok-web", {
@@ -365,14 +392,15 @@ export default function TikTokWebClient() {
   async function addResult(result: ResultRow, queuedAt: number, finalizeOverride?: PublishMode) {
     if (!result.outputUrl) return;
     const suggestion = suggestFromResult(result);
+    const autoplayCareer = autoplayTikTokCareer(result);
     await enqueueClips([{
       id: id("result"),
-      label: result.projectTitle,
+      label: tikTokResultDisplayTitle(result),
       mediaUrl: result.outputUrl || "",
       source: "result",
       resultId: result.id,
       career: String(result.projectCareer || "").trim(),
-      caption: "",
+      caption: autoplayCareer,
       suggestedCaption: suggestion.caption,
       suggestedHashtags: suggestion.hashtags,
     }], queuedAt, finalizeOverride);
@@ -480,7 +508,7 @@ export default function TikTokWebClient() {
     if (!queuedClips.length || !queueSettingsValid(queuedClips.length, queuedAt, effectiveMode)) return;
     const scheduleOffset = jobs.filter((job) => job.finalize === "schedule").length;
     const assisted = await Promise.all(queuedClips.map(async (clip) => {
-      if (captionMode !== "ai") return null;
+      if (captionMode !== "ai" || clip.caption.trim()) return null;
       try {
         const response = await localBridgeFetch("/api/content-assistant/tiktok-copy", {
           method: "POST",
@@ -558,18 +586,21 @@ export default function TikTokWebClient() {
 
   function startEditingJob(job: PostJob) {
     setEditingJobId(job.id);
-    setEditingCopy({ caption: job.caption, hashtags: job.hashtags.map((tag) => `#${tag}`).join(" ") });
+    setEditingCopy([job.caption, job.hashtags.map((tag) => `#${tag}`).join(" ")].filter(Boolean).join(" "));
   }
 
   function saveEditingJob() {
-    const caption = editingCopy.caption.trim();
-    if (!editingJobId || !caption) return setError("กรุณาใส่ Caption ก่อนบันทึก");
-    const editedHashtags = normalizeTikTokHashtags(editingCopy.hashtags);
-    patchJob(editingJobId, { caption: caption.slice(0, 2_200), hashtags: editedHashtags });
+    const edited = editingCopy.trim();
+    if (!editingJobId || !edited) return setError("กรุณาใส่ Caption ก่อนบันทึก");
+    // Split the one field back into the caption/hashtag pair the Queue and Bridge work with.
+    // This is the same composer the Bridge uses, so an edit cannot smuggle past the five-tag
+    // cap or leave a duplicate tag behind.
+    const copy = normalizeTikTokPostCopy(edited, [], 5);
+    patchJob(editingJobId, { caption: copy.caption.slice(0, 2_200), hashtags: copy.hashtags });
     setEditingJobId("");
-    setEditingCopy({ caption: "", hashtags: "" });
+    setEditingCopy("");
     setError("");
-    setNotice("บันทึก Caption และ Hashtag ใน Queue แล้ว");
+    setNotice(`บันทึก Caption ใน Queue แล้ว (${copy.hashtags.length}/5 Hashtag)`);
   }
 
   function runQueue() {
@@ -692,8 +723,7 @@ export default function TikTokWebClient() {
               </div>
               {editingJobId === job.id
                 ? <div className={styles.jobEditor}>
-                    <label><span>Caption</span><textarea maxLength={2200} rows={3} value={editingCopy.caption} onChange={(event) => setEditingCopy((current) => ({ ...current, caption: event.target.value }))} /></label>
-                    <label><span>Hashtag (สูงสุด 5)</span><input value={editingCopy.hashtags} onChange={(event) => setEditingCopy((current) => ({ ...current, hashtags: event.target.value }))} placeholder="#อาชีพ #กำลังใจ" /></label>
+                    <label><span>Caption (ใส่ #Hashtag ได้เลย สูงสุด 5)</span><textarea maxLength={2200} rows={4} value={editingCopy} onChange={(event) => setEditingCopy(event.target.value)} placeholder="ข้อความ #อาชีพ #กำลังใจ" /></label>
                     <div><button type="button" onClick={saveEditingJob}><Save />บันทึก</button><button type="button" onClick={() => setEditingJobId("")}><X />ยกเลิก</button></div>
                   </div>
                 : <div className={styles.jobCopy}>
@@ -775,7 +805,7 @@ export default function TikTokWebClient() {
               const posted = Boolean(result.metadata?.tiktokPosted);
               return <div className={styles.finalItem} key={result.id}>
                 <video src={result.outputUrl || undefined} muted preload="metadata" />
-                <div className={styles.finalInfo}><strong>{result.projectTitle}</strong><small>{typeof result.durationSeconds === "number" ? `${result.durationSeconds.toFixed(3)} วินาที` : "Final video"}</small></div>
+                <div className={styles.finalInfo}><strong>{tikTokResultDisplayTitle(result)}</strong><small>{typeof result.durationSeconds === "number" ? `${result.durationSeconds.toFixed(3)} วินาที` : "Final video"}</small></div>
                 {posted ? <span className={styles.finalStatusPosted}>โพสต์แล้ว</span>
                   : added ? <span className={styles.finalStatus}><CheckCircle2 />Added</span>
                   : <div className={styles.finalActions}>

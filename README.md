@@ -62,4 +62,4 @@ Bridge ฟังเฉพาะ loopback `127.0.0.1` และเลือกพ
 
 ระบบสแกนบัญชี TikTok จาก Extension แต่ละ Chrome profile และล็อก `installId` พร้อม public account identity ลงในทุก Queue job แบบ fail-closed มีการค้นหา/รีเฟรช/ลบ account cache, สร้าง caption/hashtags จาก Result metadata, Live Log และตัวเลือก AI-generated content / Content disclosure / Your brand / Branded content ตะกร้าสินค้าถูกปิดถาวรและไม่มีเส้นทางส่ง product data ไป Bridge หรือ Extension
 
-หลังอัปเดตโค้ดส่วนนี้ ให้ restart Bridge และ Reload extension แบบ unpacked เพื่อใช้ Extension `0.15.0` ก่อนเริ่มงาน TikTok Web หรือ Grok Mode.
+หลังอัปเดตโค้ดส่วนนี้ ให้ restart Bridge และ Reload `Main Extension` สำหรับ Google Flow/TikTok พร้อม Load unpacked `Support Extension` สำหรับงาน TikTok Web ใน Chrome/โปรไฟล์อื่น.

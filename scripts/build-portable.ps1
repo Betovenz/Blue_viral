@@ -13,6 +13,7 @@ $buildRoot = Join-Path $projectRoot ".portable-build"
 $stageRoot = Join-Path $buildRoot "stage"
 $stageApp = Join-Path $stageRoot "app"
 $runtimeCache = Join-Path $buildRoot "node-runtime"
+$appiumHomeCache = Join-Path $runtimeCache "appium-home"
 $runtimeArchive = Join-Path $buildRoot "blue-viral-runtime.zip"
 $venvRoot = Join-Path $buildRoot "venv"
 $defaultReleaseRoot = Join-Path $projectRoot "release"
@@ -87,9 +88,18 @@ if (-not $SkipRuntimeInstall) {
   Copy-RequiredItem -Source (Join-Path $PSScriptRoot "portable-runtime-package.json") -Destination (Join-Path $runtimeCache "package.json")
   & npm.cmd install --prefix $runtimeCache --package-lock=false --no-audit --no-fund --ignore-scripts
   if ($LASTEXITCODE -ne 0) { throw "Portable Node runtime installation failed" }
+  $env:APPIUM_HOME = $appiumHomeCache
+  $appiumCli = Join-Path $runtimeCache "node_modules\appium\index.js"
+  & node.exe $appiumCli driver install --source=npm "appium-uiautomator2-driver@7.0.0"
+  if ($LASTEXITCODE -ne 0) { throw "Portable UiAutomator2 driver installation failed" }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $runtimeCache "node_modules\vite\bin\vite.js"))) {
   throw "Portable Node runtime cache is incomplete; run without -SkipRuntimeInstall"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $runtimeCache "node_modules\webdriverio")) `
+  -or -not (Test-Path -LiteralPath (Join-Path $runtimeCache "node_modules\appium\index.js")) `
+  -or -not (Test-Path -LiteralPath (Join-Path $appiumHomeCache "node_modules\appium-uiautomator2-driver"))) {
+  throw "Portable ADB/Appium runtime is incomplete; run without -SkipRuntimeInstall"
 }
 
 if (Test-Path -LiteralPath $stageRoot) {
@@ -98,9 +108,19 @@ if (Test-Path -LiteralPath $stageRoot) {
 New-Item -ItemType Directory -Path $stageApp -Force | Out-Null
 New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null
 
-$directories = @("dist", "public", "bridge", "lib", "drizzle", "extension", "build")
+$directories = @("dist", "public", "bridge", "lib", "drizzle", "Main Extension", "Support Extension", "build")
 foreach ($directory in $directories) {
   Copy-RequiredItem -Source (Join-Path $projectRoot $directory) -Destination (Join-Path $stageApp $directory)
+}
+foreach ($extensionDirectory in @("Main Extension", "Support Extension")) {
+  if (-not (Test-Path -LiteralPath (Join-Path $stageApp $extensionDirectory))) {
+    throw "Portable Extension directory is missing after staging: $extensionDirectory"
+  }
+}
+foreach ($retiredExtensionDirectory in @("extension", "tiktok-extension")) {
+  if (Test-Path -LiteralPath (Join-Path $stageApp $retiredExtensionDirectory)) {
+    throw "Portable contains a retired Extension directory name: $retiredExtensionDirectory"
+  }
 }
 
 $files = @("vite.config.ts", "next.config.ts", "wrangler.jsonc", "tsconfig.json")
@@ -109,6 +129,7 @@ foreach ($file in $files) {
 }
 Copy-RequiredItem -Source (Join-Path $PSScriptRoot "portable-runtime-package.json") -Destination (Join-Path $stageApp "package.json")
 Copy-RequiredItem -Source (Join-Path $runtimeCache "node_modules") -Destination (Join-Path $stageApp "node_modules")
+Copy-RequiredItem -Source $appiumHomeCache -Destination (Join-Path $stageApp "appium-home")
 
 $wranglerDeployTarget = Join-Path $stageApp ".wrangler\deploy"
 New-Item -ItemType Directory -Path $wranglerDeployTarget -Force | Out-Null
@@ -128,8 +149,31 @@ $runtimeDir = Join-Path $stageApp "runtime"
 New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
 Copy-RequiredItem -Source $nodeExecutable -Destination (Join-Path $runtimeDir "node.exe")
 
+# ADB and scrcpy are runtime functions, not build-PC assumptions. Bundle the complete tool
+# folders and let portable_launcher.py prepend them to PATH before starting the ADB Bridge.
+$adbExecutable = (Get-Command adb.exe -ErrorAction Stop).Source
+$platformToolsSource = Split-Path -Parent $adbExecutable
+$scrcpyExecutable = (Get-Command scrcpy.exe -ErrorAction Stop).Source
+$scrcpySource = Split-Path -Parent $scrcpyExecutable
+Copy-RequiredItem -Source $platformToolsSource -Destination (Join-Path $stageApp "platform-tools")
+Copy-RequiredItem -Source $scrcpySource -Destination (Join-Path $stageApp "scrcpy")
+
 if (-not (Test-Path -LiteralPath (Join-Path $stageApp "node_modules\vite\bin\vite.js"))) {
   throw "Portable Node runtime is incomplete"
+}
+foreach ($requiredAdbRuntime in @(
+  "bridge\adb-bridge.mjs",
+  "platform-tools\adb.exe",
+  "platform-tools\AdbWinApi.dll",
+  "platform-tools\AdbWinUsbApi.dll",
+  "scrcpy\scrcpy.exe",
+  "node_modules\webdriverio",
+  "node_modules\appium\index.js",
+  "appium-home\node_modules\appium-uiautomator2-driver"
+)) {
+  if (-not (Test-Path -LiteralPath (Join-Path $stageApp $requiredAdbRuntime))) {
+    throw "Portable ADB runtime is missing: $requiredAdbRuntime"
+  }
 }
 
 $stagedBridgeSource = Get-Content -LiteralPath (Join-Path $stageApp "bridge\server.mjs") -Raw

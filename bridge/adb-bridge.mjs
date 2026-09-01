@@ -35,7 +35,10 @@ const execFileAsync = promisify(execFile);
 const HOST = "127.0.0.1";
 const DEFAULT_PORT = 23480;
 const PORT = Number(process.env.BLUE_VIRAL_ADB_BRIDGE_PORT || DEFAULT_PORT);
+const INSTANCE_ID = String(process.env.BLUE_VIRAL_INSTANCE_ID || "development");
+const APP_PORT = Number(process.env.BLUE_VIRAL_APP_URL?.match(/:(\d+)$/)?.[1] || process.env.PORT || 3000) || 3000;
 const ADB_TIMEOUT_MS = 8000;
+const SCRCPY_COMMAND = process.env.BLUE_VIRAL_SCRCPY_PATH?.trim() || "scrcpy";
 
 // The dev server's port isn't fixed (vinext picks the next free one when 3000
 // is taken — e.g. by the Electron desktop build already running), so this
@@ -132,10 +135,10 @@ async function checkDevice(serial) {
 
 async function checkScrcpyAvailable() {
   try {
-    await execFileAsync("scrcpy", ["--version"], { timeout: ADB_TIMEOUT_MS });
+    await execFileAsync(SCRCPY_COMMAND, ["--version"], { timeout: ADB_TIMEOUT_MS });
     return { available: true };
   } catch (error) {
-    return { available: false, error: error.code === "ENOENT" ? "scrcpy not found on PATH" : String(error.message || error) };
+    return { available: false, error: error.code === "ENOENT" ? `scrcpy not found: ${SCRCPY_COMMAND}` : String(error.message || error) };
   }
 }
 
@@ -260,7 +263,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "GET" && url.pathname === "/health") {
       const adb = await checkAdbAvailable();
-      sendJson(res, 200, { ok: true, host: HOST, port: PORT, adb });
+      sendJson(res, 200, { ok: true, service: "blue-viral-adb", host: HOST, port: PORT, appPort: APP_PORT, instanceId: INSTANCE_ID, adb });
       return;
     }
 
@@ -319,7 +322,7 @@ const server = http.createServer(async (req, res) => {
         // window). WScript.Shell's Run(...,0,...) inside the .vbs hides the whole process
         // tree's console allocation without affecting scrcpy's separate SDL mirror window.
         const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "launch-scrcpy.vbs");
-        const child = spawn("wscript.exe", [scriptPath, serial], { detached: true, stdio: "ignore", windowsHide: true });
+        const child = spawn("wscript.exe", [scriptPath, SCRCPY_COMMAND, serial], { detached: true, stdio: "ignore", windowsHide: true });
         // Never awaited/joined — a late spawn failure would otherwise emit an unhandled 'error'
         // and crash this bridge.
         child.on("error", () => {});

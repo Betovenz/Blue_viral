@@ -6,27 +6,57 @@
 // reserves 512 device slots by default (configurable) and repairs old/duplicate mappings.
 
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
 const HOST = "127.0.0.1";
 const BASE_PATH = "/";
-const BASE_APPIUM_PORT = 4723;
-const BASE_SYSTEM_PORT = 30_000;
-const BASE_MJPEG_PORT = 31_000;
 const START_TIMEOUT_MS = 60_000;
 const APPIUM_COMMAND = process.env.BLUE_VIRAL_APPIUM_COMMAND || (process.platform === "win32" ? "appium.cmd" : "appium");
+
+function readCommandPrefixArgs(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string") ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+const APPIUM_COMMAND_PREFIX_ARGS = readCommandPrefixArgs(process.env.BLUE_VIRAL_APPIUM_ARGS_JSON);
 
 function boundedInteger(value, fallback, min, max) {
   const parsed = Number(value);
   return Number.isInteger(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
 }
 
-// 30 workers gives a 60-device cohort two sessions per Appium process. This removes the
-// old eight-process queue without paying the RAM/process cost of one Node server per phone.
-const APPIUM_SERVER_POOL_SIZE = boundedInteger(process.env.BLUE_VIRAL_APPIUM_SERVER_POOL_SIZE, 30, 1, 64);
-const MAX_DEVICE_SLOTS = boundedInteger(process.env.BLUE_VIRAL_ADB_MAX_DEVICES, 512, 128, 1_000);
+// Ten Appium servers comfortably host 80+ independent UiAutomator2 sessions while avoiding
+// the CPU/RAM storm caused by the former 30-process pool. Device-side ports remain unique;
+// sharing only the lightweight Appium HTTP server does not share UiAutomator2 state.
+const APPIUM_SERVER_POOL_SIZE = boundedInteger(process.env.BLUE_VIRAL_APPIUM_SERVER_POOL_SIZE, 10, 1, 32);
+const MAX_CONCURRENT_SERVER_STARTS = boundedInteger(process.env.BLUE_VIRAL_APPIUM_START_CONCURRENCY, 3, 1, 10);
+const MAX_DEVICE_SLOTS = boundedInteger(process.env.BLUE_VIRAL_ADB_MAX_DEVICES, 1_000, 128, 1_000);
+const BASE_APPIUM_PORT = boundedInteger(
+  process.env.BLUE_VIRAL_APPIUM_BASE_PORT,
+  4_723,
+  1_024,
+  65_535 - APPIUM_SERVER_POOL_SIZE,
+);
+const BASE_SYSTEM_PORT = boundedInteger(
+  process.env.BLUE_VIRAL_UI2_SYSTEM_PORT_BASE,
+  30_000,
+  1_024,
+  65_535 - MAX_DEVICE_SLOTS,
+);
+const BASE_MJPEG_PORT = boundedInteger(
+  process.env.BLUE_VIRAL_UI2_MJPEG_PORT_BASE,
+  31_000,
+  1_024,
+  65_535 - MAX_DEVICE_SLOTS,
+);
 
 const stateDir = path.resolve(process.env.BLUE_VIRAL_STATE_DIR
   || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Blue Viral"));
@@ -87,26 +117,28 @@ function normalizePortMap(input) {
   return normalized;
 }
 
-function findAvailableSlot(udid) {
+export function reserveAppiumPorts(udids = []) {
+  const requested = [...new Set(udids.map((value) => String(value || "").trim()).filter(Boolean))];
   const raw = readPortMap();
   const map = normalizePortMap(raw);
-  if (map[udid]) {
-    if (JSON.stringify(raw) !== JSON.stringify(map)) writePortMap(map);
-    return map[udid];
-  }
   const usedSlots = new Set(Object.values(map).map((entry) => entry.slot));
-  let slot = 0;
-  while (usedSlots.has(slot) && slot < MAX_DEVICE_SLOTS) slot += 1;
-  if (slot >= MAX_DEVICE_SLOTS) throw new Error(`ADB device capacity exceeded (${MAX_DEVICE_SLOTS} devices)`);
-  const created = makeAppiumPortSlot(slot, udid);
-  map[udid] = created;
-  writePortMap(map);
-  return created;
+  let changed = JSON.stringify(raw) !== JSON.stringify(map);
+  let nextSlot = 0;
+  for (const udid of requested) {
+    if (map[udid]) continue;
+    while (usedSlots.has(nextSlot) && nextSlot < MAX_DEVICE_SLOTS) nextSlot += 1;
+    if (nextSlot >= MAX_DEVICE_SLOTS) throw new Error(`ADB device capacity exceeded (${MAX_DEVICE_SLOTS} devices)`);
+    map[udid] = makeAppiumPortSlot(nextSlot, udid);
+    usedSlots.add(nextSlot);
+    changed = true;
+  }
+  // One atomic registry write per Start All batch instead of 80+ read/write cycles.
+  if (changed) writePortMap(map);
+  return requested.map((udid) => map[udid]);
 }
 
-export function reserveAppiumPorts(udids = []) {
-  return [...new Set(udids.map((value) => String(value || "").trim()).filter(Boolean))]
-    .map((udid) => findAvailableSlot(udid));
+function findAvailableSlot(udid) {
+  return reserveAppiumPorts([udid])[0];
 }
 
 async function isAppiumPortOpen(host, port, pathname) {
@@ -122,10 +154,40 @@ async function isAppiumPortOpen(host, port, pathname) {
   }
 }
 
+async function isTcpPortOpen(host, port) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    const finish = (open) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(750);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
+
 const childByPort = new Map();
 const startingByPort = new Map();
 const readyAtByPort = new Map();
 const SERVER_HEALTH_TTL_MS = 15_000;
+let activeServerStarts = 0;
+const serverStartWaiters = [];
+
+async function withServerStartSlot(task) {
+  if (activeServerStarts >= MAX_CONCURRENT_SERVER_STARTS) {
+    await new Promise((resolve) => serverStartWaiters.push(resolve));
+  }
+  activeServerStarts += 1;
+  try {
+    return await task();
+  } finally {
+    activeServerStarts -= 1;
+    serverStartWaiters.shift()?.();
+  }
+}
 
 async function spawnAppiumServer(info) {
   const args = [
@@ -135,14 +197,23 @@ async function spawnAppiumServer(info) {
     "--log-no-colors",
   ];
   if (String(process.env.BLUE_VIRAL_APPIUM_RELAXED_SECURITY || "1") === "1") args.push("--relaxed-security");
-  const child = spawn(APPIUM_COMMAND, args, {
+  // Portable passes its bundled node.exe plus appium/index.js as a prefix argument. Running
+  // an absolute appium.cmd path through shell:true breaks as soon as the portable folder has
+  // spaces (for example "Blue Viral Portable ...") and cmd.exe exits with code 1.
+  const commandArgs = [...APPIUM_COMMAND_PREFIX_ARGS, ...args];
+  const child = spawn(APPIUM_COMMAND, commandArgs, {
     windowsHide: true,
-    shell: process.platform === "win32",
+    shell: process.platform === "win32" && APPIUM_COMMAND_PREFIX_ARGS.length === 0 && /\.cmd$/i.test(APPIUM_COMMAND),
     stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout?.on("data", () => {});
+  let diagnostics = "";
+  const rememberOutput = (chunk) => {
+    diagnostics = `${diagnostics}${chunk.toString("utf8")}`.slice(-8_000);
+  };
+  child.stdout?.on("data", rememberOutput);
   child.stderr?.on("data", (chunk) => {
     const message = chunk.toString("utf8");
+    rememberOutput(chunk);
     if (/error/i.test(message)) console.error(`[appium-pool:${info.appiumPort}] ${message.trim()}`);
   });
   childByPort.set(info.appiumPort, child);
@@ -156,7 +227,10 @@ async function spawnAppiumServer(info) {
       readyAtByPort.set(info.appiumPort, Date.now());
       return;
     }
-    if (child.exitCode !== null) throw new Error(`Appium pool server on port ${info.appiumPort} exited early (code ${child.exitCode})`);
+    if (child.exitCode !== null) {
+      const detail = diagnostics.trim().replace(/\s+/g, " ").slice(-1_200);
+      throw new Error(`Appium pool server on port ${info.appiumPort} exited early (code ${child.exitCode})${detail ? ` — ${detail}` : ""}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error(`Appium pool server on port ${info.appiumPort} did not become ready within ${START_TIMEOUT_MS}ms`);
@@ -164,12 +238,20 @@ async function spawnAppiumServer(info) {
 
 async function ensureAppiumServer(info) {
   if (Date.now() - (readyAtByPort.get(info.appiumPort) || 0) < SERVER_HEALTH_TTL_MS) return info;
-  if (await isAppiumPortOpen(info.host, info.appiumPort, info.path)) {
+  const ownedChild = childByPort.get(info.appiumPort);
+  if (ownedChild && await isAppiumPortOpen(info.host, info.appiumPort, info.path)) {
     readyAtByPort.set(info.appiumPort, Date.now());
     return info;
   }
+  // Never attach Blue Viral sessions to an Appium server owned by another program. The
+  // Portable launcher normally moves the whole pool before startup; this second guard closes
+  // the race where another program claims a selected port before the first ADB run begins.
+  if (!ownedChild && await isTcpPortOpen(info.host, info.appiumPort)) {
+    throw new Error(`Appium port ${info.appiumPort} was claimed by another program after startup; restart Blue Viral to allocate a new port block`);
+  }
   if (!startingByPort.has(info.appiumPort)) {
-    const startPromise = spawnAppiumServer(info).finally(() => startingByPort.delete(info.appiumPort));
+    const startPromise = withServerStartSlot(() => spawnAppiumServer(info))
+      .finally(() => startingByPort.delete(info.appiumPort));
     startingByPort.set(info.appiumPort, startPromise);
   }
   await startingByPort.get(info.appiumPort);
@@ -205,6 +287,7 @@ export function appiumPortCapacity() {
   return {
     maxDevices: MAX_DEVICE_SLOTS,
     serverPoolSize: APPIUM_SERVER_POOL_SIZE,
+    maxConcurrentServerStarts: MAX_CONCURRENT_SERVER_STARTS,
     appiumPorts: Array.from({ length: APPIUM_SERVER_POOL_SIZE }, (_, index) => BASE_APPIUM_PORT + index),
     systemPortRange: [BASE_SYSTEM_PORT, BASE_SYSTEM_PORT + MAX_DEVICE_SLOTS - 1],
     mjpegPortRange: [BASE_MJPEG_PORT, BASE_MJPEG_PORT + MAX_DEVICE_SLOTS - 1],

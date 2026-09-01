@@ -10,8 +10,8 @@ This mapping records the owner-approved architecture. It deliberately excludes F
 
 | AutoGT Pro source | Blue Viral target | Contract carried forward |
 | --- | --- | --- |
-| `extension/src/background.js` | `extension/src/background.js` | Stable `installId`, profile label, reconnecting hello/status, Labs/Google session harvest, Flow tab ensure/open, fresh image/video reCAPTCHA mint/refresh |
-| `extension/src/lib/protocol.js` | `extension/src/lib/protocol.js` | Exact versioned command envelope and capability list |
+| `Main Extension/src/background.js` | `Main Extension/src/background.js` | Stable `installId`, profile label, reconnecting hello/status, Labs/Google session harvest, Flow tab ensure/open, fresh image/video reCAPTCHA mint/refresh |
+| `Main Extension/src/lib/protocol.js` | `Main Extension/src/lib/protocol.js` | Exact versioned command envelope and capability list |
 | `server.js` extension socket registry | `bridge/extension-registry.mjs`, `bridge/server.mjs` | Socket selected by exact `installId`; installed version/protocol/capabilities must match before a queue item is claimed |
 | `runtime/extension-profiles.json` | `%LOCALAPPDATA%\Blue Viral\extension-profiles.json` | Safe profile metadata only; no token, cookie, session, captcha, prompt, or signed URL |
 | account/session handling in `server.js` | `bridge/character-flow.mjs` | Per-profile Labs + Google cookie capture is DPAPI-protected at rest; access token exists only at runtime; reconnect is bound to the same `installId` |

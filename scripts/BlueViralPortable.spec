@@ -51,6 +51,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=[str(project_root / "extension" / "icons" / "blue-viral-128.png")],
+    icon=[str(project_root / "Main Extension" / "icons" / "blue-viral-128.png")],
     version=str(project_root / "scripts" / "blue-viral-version.txt"),
 )

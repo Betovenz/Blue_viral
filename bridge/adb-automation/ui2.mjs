@@ -31,9 +31,9 @@ function boundedInteger(value, fallback, min, max) {
 const SESSION_HEALTH_TTL_MS = boundedInteger(process.env.BLUE_VIRAL_UI2_HEALTH_TTL_MS, 30_000, 1_000, 300_000);
 const MAX_CONCURRENT_SESSION_CREATIONS = boundedInteger(
   process.env.BLUE_VIRAL_UI2_CREATE_CONCURRENCY,
-  20,
+  12,
   1,
-  60,
+  32,
 );
 let activeSessionCreations = 0;
 const sessionCreationWaiters = [];

@@ -34,7 +34,7 @@ function connectExtension({ disconnectOnFirstCommand = false } = {}) {
         v: 4,
         type: "ext.hello",
         jobId: null,
-        data: { installId, profileLabel: "Chrome Soak", extensionRole: "main", version: "0.15.0", protocolVersion: 4, capabilities },
+        data: { installId, profileLabel: "Chrome Soak", extensionRole: "main", version: "0.15.3", protocolVersion: 4, capabilities },
       }));
       resolve(socket);
     });

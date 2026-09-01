@@ -5,7 +5,7 @@
 // of the reference app's /api/post-schedules, /api/post-history/used-media, /api/run,
 // /api/stop, /api/stop-all, /api/status/:deviceId.
 
-const ADB_BRIDGE_URL = "http://127.0.0.1:23480";
+import { localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
 
 export type PostSchedule = {
   enabled: boolean;
@@ -24,13 +24,13 @@ export type PostSchedule = {
 export type UsedMedia = { received: string[]; posted: string[]; used: string[]; updatedAt: string | null };
 
 export async function fetchSchedule(deviceId: string): Promise<PostSchedule | null> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/post-schedules/${encodeURIComponent(deviceId)}`);
+  const res = await localAdbBridgeFetch(`/post-schedules/${encodeURIComponent(deviceId)}`);
   const data = await res.json() as { ok?: boolean; schedule?: PostSchedule | null };
   return data.ok ? data.schedule ?? null : null;
 }
 
 export async function saveSchedule(deviceId: string, patch: Partial<PostSchedule>): Promise<PostSchedule | null> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/post-schedules`, {
+  const res = await localAdbBridgeFetch("/post-schedules", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ deviceId, ...patch }),
@@ -41,7 +41,7 @@ export async function saveSchedule(deviceId: string, patch: Partial<PostSchedule
 }
 
 export async function fetchUsedMediaForDevice(deviceId: string): Promise<UsedMedia> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/post-history/used-media/${encodeURIComponent(deviceId)}`);
+  const res = await localAdbBridgeFetch(`/post-history/used-media/${encodeURIComponent(deviceId)}`);
   const data = await res.json() as { ok?: boolean } & Partial<UsedMedia>;
   return {
     received: data.received || [],
@@ -52,7 +52,7 @@ export async function fetchUsedMediaForDevice(deviceId: string): Promise<UsedMed
 }
 
 export async function fetchUsedMediaMap(): Promise<Record<string, UsedMedia>> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/post-history/used-media`);
+  const res = await localAdbBridgeFetch("/post-history/used-media");
   const data = await res.json() as { ok?: boolean; usedMedia?: Record<string, UsedMedia> };
   return data.ok ? data.usedMedia || {} : {};
 }
@@ -68,7 +68,7 @@ export type RunDevicePayload = {
 // (where device-settings-store.ts keeps per-device settings), and it needs a real base URL
 // to fetch /api/results itself when resolving selected media to download.
 export async function runDevice(deviceId: string, payload: RunDevicePayload): Promise<{ running: boolean; startedAt: string | null }> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/run`, {
+  const res = await localAdbBridgeFetch("/run", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ deviceId, appBaseUrl: window.location.origin, ...payload }),
@@ -89,7 +89,7 @@ export type RunAllDeviceResult = {
 export async function runAllDevices(
   devices: { deviceId: string; payload: RunDevicePayload }[],
 ): Promise<RunAllDeviceResult[]> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/run-all`, {
+  const res = await localAdbBridgeFetch("/run-all", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -103,7 +103,7 @@ export async function runAllDevices(
 }
 
 export async function stopDevice(deviceId: string): Promise<void> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/stop`, {
+  const res = await localAdbBridgeFetch("/stop", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId }),
   });
   const data = await res.json() as { ok?: boolean; error?: string };
@@ -111,7 +111,7 @@ export async function stopDevice(deviceId: string): Promise<void> {
 }
 
 export async function stopAllDevices(deviceIds: string[]): Promise<void> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/stop-all`, {
+  const res = await localAdbBridgeFetch("/stop-all", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceIds }),
   });
   const data = await res.json() as { ok?: boolean; error?: string };
@@ -119,13 +119,13 @@ export async function stopAllDevices(deviceIds: string[]): Promise<void> {
 }
 
 export async function fetchDeviceStatus(deviceId: string): Promise<{ running: boolean; startedAt: string | null }> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/status/${encodeURIComponent(deviceId)}`);
+  const res = await localAdbBridgeFetch(`/status/${encodeURIComponent(deviceId)}`);
   const data = await res.json() as { ok?: boolean; running?: boolean; startedAt?: string | null };
   return { running: Boolean(data.running), startedAt: data.startedAt ?? null };
 }
 
 export async function fetchDeviceLogs(deviceId: string): Promise<{ at: string; message: string }[]> {
-  const res = await fetch(`${ADB_BRIDGE_URL}/logs/${encodeURIComponent(deviceId)}`);
+  const res = await localAdbBridgeFetch(`/logs/${encodeURIComponent(deviceId)}`);
   const data = await res.json() as { ok?: boolean; logs?: { at: string; message: string }[] };
   return data.ok ? data.logs || [] : [];
 }

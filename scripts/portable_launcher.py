@@ -28,7 +28,7 @@ from pathlib import Path
 import httpx  # noqa: F401
 
 # Imported explicitly so PyInstaller collects the pywebview/WebView2 stack used
-# for the visible app window (the extension-host Chrome process is hidden now).
+# for the one visible native app window.
 import webview  # noqa: F401
 
 
@@ -36,8 +36,14 @@ APP_NAME = "Blue Viral"
 RUNTIME_VERSION = "0.1.0-portable-1"
 APP_PORT = int(os.environ.get("BLUE_VIRAL_PORTABLE_APP_PORT", "3000"))
 BRIDGE_PORT = int(os.environ.get("BLUE_VIRAL_PORTABLE_BRIDGE_PORT", "22222"))
+ADB_BRIDGE_PORT = int(os.environ.get("BLUE_VIRAL_PORTABLE_ADB_BRIDGE_PORT", "23480"))
+APPIUM_BASE_PORT = int(os.environ.get("BLUE_VIRAL_PORTABLE_APPIUM_BASE_PORT", "4723"))
+UI2_SYSTEM_PORT_BASE = int(os.environ.get("BLUE_VIRAL_PORTABLE_UI2_SYSTEM_PORT_BASE", "30000"))
+UI2_MJPEG_PORT_BASE = int(os.environ.get("BLUE_VIRAL_PORTABLE_UI2_MJPEG_PORT_BASE", "31000"))
 APP_URL = f"http://127.0.0.1:{APP_PORT}"
 BRIDGE_URL = f"http://127.0.0.1:{BRIDGE_PORT}/api/health"
+ADB_BRIDGE_URL = f"http://127.0.0.1:{ADB_BRIDGE_PORT}/health"
+INSTANCE_ID = f"portable-{uuid.uuid4().hex}"
 
 
 def resource_root() -> Path:
@@ -322,19 +328,85 @@ def migrate_legacy_media(state: Path) -> Path:
     return target
 
 
+def prepare_portable_appium_home(root: Path, state: Path) -> Path:
+    """Create a movable Appium extension registry outside the read-only release folder."""
+    driver_root = root / "appium-home" / "node_modules" / "appium-uiautomator2-driver"
+    package_file = driver_root / "package.json"
+    metadata = json.loads(package_file.read_text(encoding="utf-8"))
+    version = str(metadata.get("version") or "7.0.0")
+    appium_version = str((metadata.get("peerDependencies") or {}).get("appium") or "^3.0.0-rc.2")
+    appium_home = state / "appium-home"
+    registry = appium_home / "node_modules" / ".cache" / "appium" / "extensions.yaml"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    # Appium stores installPath as an absolute path. The registry created while building
+    # therefore points back to .portable-build and fails as soon as the release is moved.
+    # Recreate it on every launch so it always targets the bundled driver beside this EXE.
+    install_path = json.dumps(driver_root.as_posix(), ensure_ascii=False)
+    registry.write_text(
+        "drivers:\n"
+        "  uiautomator2:\n"
+        "    pkgName: appium-uiautomator2-driver\n"
+        f"    version: {version}\n"
+        "    installType: npm\n"
+        f"    installSpec: appium-uiautomator2-driver@{version}\n"
+        f"    installPath: {install_path}\n"
+        f"    appiumVersion: {appium_version}\n"
+        "    automationName: UiAutomator2\n"
+        "    platformNames:\n"
+        "      - Android\n"
+        "    mainClass: AndroidUiautomator2Driver\n"
+        "    scripts:\n"
+        "      reset: scripts/reset.js\n"
+        "    doctor:\n"
+        "      checks:\n"
+        "        - ./build/lib/doctor/required-checks.js\n"
+        "        - ./build/lib/doctor/optional-checks.js\n"
+        "plugins: {}\n"
+        "schemaRev: 4\n",
+        encoding="utf-8",
+    )
+    return appium_home
+
+
 def configure_environment() -> dict[str, str]:
     root = app_root()
     state = local_data_root()
+    appium_home = prepare_portable_appium_home(root, state)
     media_dir = Path(os.environ.get("BLUE_VIRAL_MEDIA_DIR") or documents_media_root())
     media_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
+    portable_path = os.pathsep.join(
+        [
+            str(root / "runtime"),
+            str(root / "platform-tools"),
+            str(root / "scrcpy"),
+            env.get("PATH", ""),
+        ]
+    )
     env.update(
         {
             "HOST": "127.0.0.1",
             "PORT": str(APP_PORT),
             "BLUE_VIRAL_APP_URL": APP_URL,
             "BLUE_VIRAL_BRIDGE_PORT": str(BRIDGE_PORT),
+            "BLUE_VIRAL_ADB_BRIDGE_PORT": str(ADB_BRIDGE_PORT),
+            "BLUE_VIRAL_ADB_MAX_DEVICES": env.get("BLUE_VIRAL_ADB_MAX_DEVICES", "1000"),
+            "BLUE_VIRAL_APPIUM_SERVER_POOL_SIZE": env.get("BLUE_VIRAL_APPIUM_SERVER_POOL_SIZE", "10"),
+            "BLUE_VIRAL_APPIUM_START_CONCURRENCY": env.get("BLUE_VIRAL_APPIUM_START_CONCURRENCY", "3"),
+            "BLUE_VIRAL_APPIUM_BASE_PORT": str(APPIUM_BASE_PORT),
+            "BLUE_VIRAL_UI2_SYSTEM_PORT_BASE": str(UI2_SYSTEM_PORT_BASE),
+            "BLUE_VIRAL_UI2_MJPEG_PORT_BASE": str(UI2_MJPEG_PORT_BASE),
+            "BLUE_VIRAL_UI2_CREATE_CONCURRENCY": env.get("BLUE_VIRAL_UI2_CREATE_CONCURRENCY", "12"),
+            "BLUE_VIRAL_ADB_COMMAND_CONCURRENCY": env.get("BLUE_VIRAL_ADB_COMMAND_CONCURRENCY", "32"),
+            "BLUE_VIRAL_ADB_COHORT_READY_TIMEOUT_MS": env.get("BLUE_VIRAL_ADB_COHORT_READY_TIMEOUT_MS", "1800000"),
+            "BLUE_VIRAL_SCRCPY_PATH": str(root / "scrcpy" / "scrcpy.exe"),
+            "BLUE_VIRAL_APPIUM_COMMAND": str(root / "runtime" / "node.exe"),
+            "BLUE_VIRAL_APPIUM_ARGS_JSON": json.dumps([str(root / "node_modules" / "appium" / "index.js")]),
+            "APPIUM_HOME": str(appium_home),
+            "ANDROID_HOME": str(root),
+            "ANDROID_SDK_ROOT": str(root),
             "BLUE_VIRAL_RUNTIME_ROOT": str(root),
+            "BLUE_VIRAL_INSTANCE_ID": INSTANCE_ID,
             "BLUE_VIRAL_STATE_DIR": str(state),
             "BLUE_VIRAL_D1_STATE_DIR": str(state / "database"),
             "BLUE_VIRAL_MEDIA_DIR": str(media_dir),
@@ -347,6 +419,7 @@ def configure_environment() -> dict[str, str]:
             "MINIFLARE_REGISTRY_PATH": str(state / "database" / "registry"),
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
+            "PATH": portable_path,
         }
     )
     return env
@@ -380,32 +453,60 @@ def loading_page_html() -> str:
     return """<!doctype html><html><head><meta charset="utf-8">
 <title>Blue Viral</title>
 <style>
-  html,body{height:100%;margin:0;background:#0a1e33;color:#5b8ba8;
-    font-family:"Segoe UI",sans-serif;display:flex;align-items:center;
-    justify-content:center;font-size:14px}
-  .spin{width:22px;height:22px;margin-right:10px;border-radius:50%;
-    border:2.5px solid rgba(91,139,168,.25);border-top-color:#5b8ba8;
-    animation:sp .8s linear infinite}
-  @keyframes sp{to{transform:rotate(360deg)}}
-  .row{display:flex;align-items:center}
+  :root{--bg:#020c18;--line:#2b3e52;--muted:#aeb8c6;--text:#f2f5fa;
+    --blue:#0867f7;--cyan:#19a7ff;--purple:#a56cff}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--text);
+    font-family:"Noto Sans Thai",Tahoma,Arial,sans-serif}
+  .stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:var(--bg);color:var(--text)}
+  .center{display:flex;flex-direction:column;align-items:center}
+  .badge{width:64px;height:64px;border-radius:18px;
+    background:linear-gradient(135deg,var(--blue),var(--purple));display:flex;
+    align-items:center;justify-content:center;box-shadow:0 8px 30px rgba(8,103,247,.35);
+    animation:pulse 2.2s ease-in-out infinite}
+  .icon{width:30px;height:30px;margin-left:3px}
+  @keyframes pulse{0%,100%{transform:scale(1);box-shadow:0 8px 30px rgba(8,103,247,.35)}
+    50%{transform:scale(1.06);box-shadow:0 8px 44px rgba(8,103,247,.55)}}
+  .wordmark{font-size:22px;font-weight:800;letter-spacing:.5px;margin-top:16px}
+  .cyan{color:var(--cyan)}
+  .line{width:140px;height:2px;background:var(--line);border-radius:2px;margin-top:16px;
+    overflow:hidden;position:relative}
+  .line::after{content:"";position:absolute;inset:0;width:40%;
+    background:linear-gradient(90deg,transparent,var(--cyan),transparent);
+    animation:sweep 1.6s ease-in-out infinite}
+  @keyframes sweep{0%{transform:translateX(-100%)}100%{transform:translateX(350%)}}
+  .status{margin-top:18px;font-size:12.5px;color:var(--muted);display:flex;align-items:center}
+  .dots span{animation:dot 1.4s infinite;opacity:.2}.dots span:nth-child(2){animation-delay:.2s}
+  .dots span:nth-child(3){animation-delay:.4s}
+  @keyframes dot{0%,80%,100%{opacity:.2}40%{opacity:1}}
+  @media(prefers-reduced-motion:reduce){.badge,.line::after,.dots span{animation:none}}
 </style></head>
-<body><div class="row"><div class="spin"></div><span>&#3585;&#3635;&#3621;&#3633;&#3591;&#3648;&#3611;&#3636;&#3604; Blue Viral&hellip;</span></div>
+<body><div class="stage"><div class="center">
+  <div class="badge"><svg class="icon" viewBox="0 0 24 24" fill="white"><path d="M8 5v14l11-7z" /></svg></div>
+  <div class="wordmark">BLUE <span class="cyan">VIRAL</span></div>
+  <div class="line"></div>
+  <div class="status">&#3585;&#3635;&#3621;&#3633;&#3591;&#3648;&#3611;&#3636;&#3604; Blue Viral<span class="dots"><span>.</span><span>.</span><span>.</span></span></div>
+</div></div>
 </body></html>"""
-
-
-def find_chrome() -> Path | None:
-    candidates = [
-        Path(os.environ.get("PROGRAMFILES", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-        Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-    ]
-    return next((path for path in candidates if path.is_file()), None)
 
 
 def port_is_open(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.4)
         return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def port_is_available(port: int) -> bool:
+    """Check whether this process could bind a port without waiting on TCP timeouts."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
 
 
 def find_free_port(preferred: int, span: int = 100) -> int:
@@ -415,14 +516,41 @@ def find_free_port(preferred: int, span: int = 100) -> int:
     raise RuntimeError(f"No free port found near {preferred}")
 
 
-def json_health(url: str, expected_service: str) -> bool:
+def find_free_port_block(preferred: int, count: int, search_span: int = 12000) -> int:
+    """Find one contiguous loopback block, skipping directly past each occupied port."""
+    start = max(1024, preferred)
+    limit = min(65535 - count + 1, start + search_span)
+    candidate = start
+    while candidate <= limit:
+        conflict = next(
+            (port for port in range(candidate, candidate + count) if not port_is_available(port)),
+            None,
+        )
+        if conflict is None:
+            return candidate
+        candidate = conflict + 1
+    raise RuntimeError(f"No free block of {count} ports found near {preferred}")
+
+
+def json_health_payload(url: str) -> dict | None:
     try:
         with urllib.request.urlopen(url, timeout=1.5) as response:
             payload = json.loads(response.read(1024 * 1024).decode("utf-8"))
-        healthy = payload.get("ok") is True or payload.get("status") == "ok"
-        return healthy and payload.get("service") == expected_service
+        return payload if isinstance(payload, dict) else None
     except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+def json_health(url: str, expected_service: str | None = None, expected_instance: str | None = None) -> bool:
+    payload = json_health_payload(url)
+    if payload is None:
         return False
+    healthy = payload.get("ok") is True or payload.get("status") == "ok"
+    return (
+        healthy
+        and (expected_service is None or payload.get("service") == expected_service)
+        and (expected_instance is None or payload.get("instanceId") == expected_instance)
+    )
 
 
 def wait_until(predicate, children: list[subprocess.Popen], seconds: float, label: str) -> None:
@@ -449,14 +577,6 @@ def terminate_tree(process: subprocess.Popen | None) -> None:
     )
 
 
-def copy_extension_to_stable_location(root: Path, state: Path) -> Path:
-    source = root / "extension"
-    target = state / "Blue Viral Main Extension"
-    if source.is_dir():
-        shutil.copytree(source, target, dirs_exist_ok=True)
-    return target
-
-
 def lifecycle(message: str) -> None:
     log = local_data_root() / "logs" / "portable-lifecycle.log"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -469,28 +589,60 @@ def main() -> int:
         return run_flow_adapter()
 
     root = app_root()
+    smoke_test = "--smoke-test" in sys.argv[1:]
     lifecycle(f"launcher start smoke={'--smoke-test' in sys.argv[1:]} root={root}")
     state = local_data_root()
     os.environ["BLUE_VIRAL_MEDIA_DIR"] = str(migrate_legacy_media(state))
 
-    # Prefer the default ports untouched; only hunt for a free one if something
-    # else already holds it (and it isn't our own reusable instance answering health).
-    global APP_PORT, APP_URL, BRIDGE_PORT, BRIDGE_URL
-    if port_is_open(APP_PORT) and not json_health(f"{APP_URL}/api/health", "blue-viral"):
+    # Every visible app owns the services it starts. Never reuse a healthy Bridge
+    # from electron.bat or another release: that mixes UI/database/log state and
+    # can dispatch one TikTok job twice. Move the complete service set instead.
+    global APP_PORT, APP_URL, BRIDGE_PORT, BRIDGE_URL, ADB_BRIDGE_PORT, ADB_BRIDGE_URL
+    global APPIUM_BASE_PORT, UI2_SYSTEM_PORT_BASE, UI2_MJPEG_PORT_BASE
+    if port_is_open(APP_PORT):
         APP_PORT = find_free_port(APP_PORT + 1)
         APP_URL = f"http://127.0.0.1:{APP_PORT}"
         lifecycle(f"app port busy; switched to {APP_PORT}")
-    if port_is_open(BRIDGE_PORT) and not json_health(BRIDGE_URL, "blue-viral"):
+    if port_is_open(BRIDGE_PORT):
         BRIDGE_PORT = find_free_port(BRIDGE_PORT + 1)
         BRIDGE_URL = f"http://127.0.0.1:{BRIDGE_PORT}/api/health"
         lifecycle(f"bridge port busy; switched to {BRIDGE_PORT}")
+    if port_is_open(ADB_BRIDGE_PORT):
+        ADB_BRIDGE_PORT = find_free_port(ADB_BRIDGE_PORT + 1)
+        ADB_BRIDGE_URL = f"http://127.0.0.1:{ADB_BRIDGE_PORT}/health"
+        lifecycle(f"adb bridge port busy; switched to {ADB_BRIDGE_PORT}")
+
+    appium_pool_size = max(1, min(32, int(os.environ.get("BLUE_VIRAL_APPIUM_SERVER_POOL_SIZE", "10"))))
+    max_device_slots = max(128, min(1000, int(os.environ.get("BLUE_VIRAL_ADB_MAX_DEVICES", "1000"))))
+    original_appium_base = APPIUM_BASE_PORT
+    APPIUM_BASE_PORT = find_free_port_block(APPIUM_BASE_PORT, appium_pool_size)
+    if APPIUM_BASE_PORT != original_appium_base:
+        lifecycle(f"appium port block busy; switched to {APPIUM_BASE_PORT}-{APPIUM_BASE_PORT + appium_pool_size - 1}")
+    original_system_base = UI2_SYSTEM_PORT_BASE
+    UI2_SYSTEM_PORT_BASE = find_free_port_block(UI2_SYSTEM_PORT_BASE, max_device_slots)
+    if UI2_SYSTEM_PORT_BASE != original_system_base:
+        lifecycle(f"uiautomator2 system port block busy; switched to {UI2_SYSTEM_PORT_BASE}-{UI2_SYSTEM_PORT_BASE + max_device_slots - 1}")
+    original_mjpeg_base = UI2_MJPEG_PORT_BASE
+    # Keep the two per-device ranges disjoint even when the system range had to move.
+    mjpeg_preferred = max(UI2_MJPEG_PORT_BASE, UI2_SYSTEM_PORT_BASE + max_device_slots)
+    UI2_MJPEG_PORT_BASE = find_free_port_block(mjpeg_preferred, max_device_slots)
+    if UI2_MJPEG_PORT_BASE != original_mjpeg_base:
+        lifecycle(f"uiautomator2 mjpeg port block busy; switched to {UI2_MJPEG_PORT_BASE}-{UI2_MJPEG_PORT_BASE + max_device_slots - 1}")
 
     env = configure_environment()
     node = root / "runtime" / "node.exe"
     vite = root / "node_modules" / "vite" / "bin" / "vite.js"
     wrangler = root / "node_modules" / "wrangler" / "bin" / "wrangler.js"
     bridge = root / "bridge" / "server.mjs"
-    required = [node, vite, wrangler, bridge, root / "dist", root / "drizzle"]
+    adb_bridge = root / "bridge" / "adb-bridge.mjs"
+    required = [
+        node, vite, wrangler, bridge, adb_bridge, root / "dist", root / "drizzle",
+        root / "platform-tools" / "adb.exe",
+        root / "scrcpy" / "scrcpy.exe",
+        root / "node_modules" / "webdriverio",
+        root / "node_modules" / "appium" / "index.js",
+        root / "appium-home" / "node_modules" / "appium-uiautomator2-driver",
+    ]
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise RuntimeError("Portable runtime is incomplete: " + ", ".join(missing))
@@ -498,16 +650,14 @@ def main() -> int:
     children: list[subprocess.Popen] = []
     app_process: subprocess.Popen | None = None
     bridge_process: subprocess.Popen | None = None
-    chrome_process: subprocess.Popen | None = None
+    adb_bridge_process: subprocess.Popen | None = None
     window: "webview.Window | None" = None
     log_dir = state / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = open(log_dir / "portable-runtime.log", "a", encoding="utf-8", buffering=1)
 
-    smoke_test = "--smoke-test" in sys.argv[1:]
-
     def startup_sequence() -> None:
-        nonlocal app_process, bridge_process
+        nonlocal app_process, bridge_process, adb_bridge_process
         try:
             migration = subprocess.run(
                 [
@@ -531,30 +681,39 @@ def main() -> int:
             if migration.returncode != 0:
                 raise RuntimeError("Database migration failed; see portable-runtime.log")
 
-            if not json_health(f"{APP_URL}/api/health", "blue-viral"):
-                app_process = subprocess.Popen(
-                    [str(node), str(vite), "preview", "--host", "127.0.0.1", "--port", str(APP_PORT)],
-                    cwd=root,
-                    env=env,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                children.append(app_process)
+            app_process = subprocess.Popen(
+                [str(node), str(vite), "preview", "--host", "127.0.0.1", "--port", str(APP_PORT)],
+                cwd=root,
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            children.append(app_process)
 
-            if not json_health(BRIDGE_URL, "blue-viral"):
-                bridge_process = subprocess.Popen(
-                    [str(node), str(bridge)],
-                    cwd=root,
-                    env=env,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                children.append(bridge_process)
+            bridge_process = subprocess.Popen(
+                [str(node), str(bridge)],
+                cwd=root,
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            children.append(bridge_process)
+
+            adb_bridge_process = subprocess.Popen(
+                [str(node), str(adb_bridge)],
+                cwd=root,
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            children.append(adb_bridge_process)
 
             wait_until(lambda: json_health(f"{APP_URL}/api/health", "blue-viral"), children, 75, "Blue Viral app")
-            wait_until(lambda: json_health(BRIDGE_URL, "blue-viral"), children, 30, "Blue Viral Bridge")
+            wait_until(lambda: json_health(BRIDGE_URL, "blue-viral", INSTANCE_ID), children, 30, "Blue Viral Bridge")
+            wait_until(lambda: json_health(ADB_BRIDGE_URL) and json_health(ADB_BRIDGE_URL, "blue-viral-adb", INSTANCE_ID), children, 30, "Blue Viral ADB Bridge")
             lifecycle("startup sequence complete")
             if window is not None:
                 window.load_url(APP_URL)
@@ -573,36 +732,6 @@ def main() -> int:
                     pass
 
     try:
-        # Start the extension-host Chrome immediately, off-screen. It no longer shows
-        # the app UI — that's a pywebview/WebView2 window now, a real native window
-        # instead of a visible browser — but it still has to be a genuine, non-headless
-        # Chrome with the extension loaded via --load-extension (headless breaks the
-        # anti-bot-detection real-browser automation), so it's parked off the visible
-        # desktop instead. Skipped for --smoke-test, which never opens one.
-        if not smoke_test:
-            chrome = find_chrome()
-            if chrome is None:
-                raise RuntimeError("Google Chrome is required for Blue Viral")
-            extension_dir = copy_extension_to_stable_location(root, state)
-            chrome_profile = state / "Chrome"
-            chrome_profile.mkdir(parents=True, exist_ok=True)
-            chrome_process = subprocess.Popen(
-                [
-                    str(chrome),
-                    "about:blank",
-                    "--window-position=-32000,-32000",
-                    "--window-size=1024,768",
-                    "--start-minimized",
-                    f"--user-data-dir={chrome_profile}",
-                    f"--load-extension={extension_dir}",
-                    "--no-first-run",
-                ],
-                cwd=root,
-                env=env,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-
         if smoke_test:
             startup_sequence()
             lifecycle("smoke health checks passed")
@@ -621,7 +750,7 @@ def main() -> int:
             x=20,
             y=20,
         )
-        icon_path = root / "extension" / "icons" / "blue-viral.ico"
+        icon_path = root / "Main Extension" / "icons" / "blue-viral.ico"
         webview.start(
             func=startup_sequence,
             gui="edgechromium",
@@ -630,8 +759,8 @@ def main() -> int:
         )
         return 0
     finally:
-        lifecycle("cleanup chrome begin")
-        terminate_tree(chrome_process)
+        lifecycle("cleanup adb bridge begin")
+        terminate_tree(adb_bridge_process)
         lifecycle("cleanup bridge begin")
         terminate_tree(bridge_process)
         lifecycle("cleanup app begin")

@@ -7,7 +7,7 @@ A standalone Chrome Manifest V3 extension that connects Blue Viral's local runne
 1. Open `chrome://extensions` in Chrome.
 2. Enable **Developer mode**.
 3. Click **Load unpacked**.
-4. Select the `Blue Viral Beta/extension` directory (the directory containing `manifest.json`).
+4. Select the `Blue Viral Beta/Main Extension` directory (the directory containing `manifest.json`).
 5. Pin **Blue Viral Main Extension** if you want its connection and provider status visible from the toolbar.
 
 Reload the extension from `chrome://extensions` after changing its source.
@@ -52,16 +52,16 @@ Every message is a JSON envelope:
 
 ### Extension to pipeline
 
-- `ext.hello`: sent after every socket open/reconnect with stable `installId`, profile label, version, protocol, and the exact six capabilities.
+- `ext.hello`: sent after every socket open/reconnect with stable `installId`, profile label, version, protocol, and the exact Main capabilities.
 - `ext.ping` / `ext.pong`: correlated liveness frames only; they are protocol messages and are not advertised capabilities.
 
 ## Required installed build
 
-The source build is Extension **0.15.0**, protocol **4**, with exactly these capabilities:
+The source build is Extension **0.15.3**, protocol **4**, with exactly these capabilities:
 
 `ping,status,ensureFlowTab,harvestLabs,mintCaptcha,refreshCaptcha,connectProvider,generateGrok,scanTikTokProfile,publishTikTok`
 
-After updating source, open `chrome://extensions`, enable Developer mode, and click **Reload** on **Blue Viral Main Extension**. Confirm `/api/extension/status` reports version `0.15.0`, compatibility `ok: true`, and no missing/unexpected/duplicate capabilities before pressing Run.
+After updating source, open `chrome://extensions`, enable Developer mode, and click **Reload** on **Blue Viral Main Extension**. Confirm `/api/extension/status` reports version `0.15.3`, compatibility `ok: true`, and no missing/unexpected/duplicate capabilities before pressing Run. Main supports both Google Flow and TikTok; the optional `Support Extension` package supports TikTok only in another Chrome/profile.
 
 The MV3 worker uses a 0.5-minute alarm plus bidirectional correlated heartbeat frames. The Bridge pings every 15 seconds, requires a pong within 10 seconds, and waits up to 45 seconds for the same `installId` to reconnect before a media/captcha stage fails. Close diagnostics contain only timestamps, numeric close code, reason category, and reconnect count.
 - `ext.status`: non-terminal status correlated by `jobId`.
@@ -92,7 +92,7 @@ Example Flow-tab command:
 }
 ```
 
-The advertised capability set is exactly `ping,status,ensureFlowTab,harvestLabs,mintCaptcha,refreshCaptcha,connectProvider,scanTikTokProfile,publishTikTok`. Missing, unexpected, duplicate, or malformed capabilities fail preflight before a queue claim. Popup-only provider navigation remains an internal Extension message and is not a WebSocket capability. Account connect/reconnect uses `harvestLabs` to return the current Chrome-profile Labs/Google session to the local backend account store. Each image and video request uses `mintCaptcha` with a fresh `IMAGE_GENERATION` or `VIDEO_GENERATION` action. Flow generation remains API-driven; the Extension does not automate the Flow UI. `scanTikTokProfile` returns the public account handle/display identity for the Extension's own Chrome profile. `publishTikTok` is constrained to media served by the active localhost Bridge, the exact selected `installId`, baskets disabled, and `prepare`, `post`, or `schedule` finalization modes.
+The advertised capability set is exactly `ping,status,ensureFlowTab,harvestLabs,mintCaptcha,refreshCaptcha,connectProvider,generateGrok,scanTikTokProfile,publishTikTok`. Missing, unexpected, duplicate, or malformed capabilities fail preflight before a queue claim. Google Flow jobs are dispatched only to `extensionRole: main`. TikTok account scanning and publishing can be dispatched to Main or TikTok Sub according to the locked account `installId`, with Main preferred when both expose the same TikTok account.
 
 Provider status has this shape:
 

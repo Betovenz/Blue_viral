@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAi/hdN6cV+8evsDpNEw00vVA71DBSNMQO4o4DJqgcG9n/4rX3cZtbhaa1W/LTU4PuB0MtaHSIZ7lB2ixll4G+qeFcV2l6TqBX1nu7w0Ltgdy7aaOF+1fco2Dp3FjbwMCCxRKSLzo8FsX0AIluPkaAstNm85Wg32fFUBPxVDMwP/PYGoDZd184bE10d5UqvDivsTltl8ACAINGJjEY1ncLy7QEpFwnzaO+z6FveqDUDW0ErYLlqq9IE8+dc4AgBgniNMFpAU4yxG7x3WPJ9hn+QD5gc7W3siW++Zfqn/8d2/1IDCZE8I9aqxJveDUSAJ9/QbVYNdGu3WDwNlTWP/cvfQIDAQAB",
   "name": "Blue Viral Main Extension",
-  "version": "0.15.0",
-  "description": "The main Chrome extension for Blue Viral provider connections and local Bridge jobs.",
+  "version": "0.15.3",
+  "description": "The main Chrome extension for Blue Viral Google Flow, TikTok posting, provider connections, and local Bridge jobs.",
   "icons": {
     "16": "icons/blue-viral-16.png",
     "32": "icons/blue-viral-32.png",
@@ -58,8 +58,7 @@
     {
       "matches": [
         "https://labs.google/*",
-        "https://grok.com/*",
-        "https://*.tiktok.com/*"
+        "https://grok.com/*"
       ],
       "js": ["src/content/provider-status.js"],
       "run_at": "document_idle"
@@ -68,7 +67,7 @@
       "matches": [
         "https://*.tiktok.com/*"
       ],
-      "js": ["src/content/tiktok-publisher.js"],
+      "js": ["src/content/provider-status.js", "src/content/tiktok-publisher.js"],
       "run_at": "document_idle"
     }
   ]

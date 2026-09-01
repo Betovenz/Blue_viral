@@ -23,7 +23,7 @@ test("Dashboard Run is wired to direct Flow and Extension-backed Grok runners", 
     readFile(new URL("../app/api/queue/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../bridge/server.mjs", import.meta.url), "utf8"),
     readFile(new URL("../bridge/character-flow.mjs", import.meta.url), "utf8"),
-    readFile(new URL("../extension/src/lib/protocol.js", import.meta.url), "utf8"),
+    readFile(new URL("../Main Extension/src/lib/protocol.js", import.meta.url), "utf8"),
   ]);
   assert.match(layout, /dashboard-v2\.css/);
   assert.match(layout, /@fontsource\/noto-sans-thai/);

@@ -8,6 +8,7 @@ import {
 import { AppShell } from "../ui";
 import { ConfirmModal } from "../shared-modals";
 import { readDeviceRegistry } from "../device-manager/device-registry-store";
+import { localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
 import { DeviceMultiPickerModal } from "./device-picker-modal";
 import { SettingsModal } from "./settings-modal";
 import { TimePickerModal } from "./time-picker-modal";
@@ -33,7 +34,6 @@ import styles from "./tiktok-adb.module.css";
 // flag on the bridge; no real posting happens yet. That's the deliberately
 // deferred next phase.
 
-const ADB_BRIDGE_URL = "http://127.0.0.1:23480";
 // Default text matches BKode_tiktok_ADB's own DEFAULT_CAPTIONS/DEFAULT_SEARCHES/DEFAULT_COMMENTS
 // (ui/app.js) verbatim, per card label (แฮชแท็ก/คำค้นหา/คอมเมนต์) — not the reference's field
 // names, since Blue Viral keeps its own F1/F2/Post column grouping for which field feeds what.
@@ -645,7 +645,7 @@ export default function TikTokAdbClient() {
   async function refreshDevices() {
     setBridgeStatus("checking");
     try {
-      const res = await fetch(`${ADB_BRIDGE_URL}/devices`, { signal: AbortSignal.timeout(4000) });
+      const res = await localAdbBridgeFetch("/devices", { signal: AbortSignal.timeout(4000) });
       const data: { ok: boolean; devices?: BridgeDevice[]; error?: string } = await res.json();
       if (!data.ok || !data.devices) {
         setBridgeStatus("offline");

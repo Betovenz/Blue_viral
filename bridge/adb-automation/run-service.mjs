@@ -13,8 +13,10 @@ import { doFlow2 } from "./flows/flow2.mjs";
 import { warmupFeed } from "./flows/warmup.mjs";
 import { rotateVpn } from "./flows/vpn.mjs";
 import { cleanupDevice } from "./flows/cleanup.mjs";
+import { forceStopTikTok, openTikTok } from "./tiktok-app.mjs";
 
 const activeRuns = new Map(); // deviceId -> { startedAt, promise }
+const TIKTOK_FLOW_START_ATTEMPTS = 2;
 
 function boundedInteger(value, fallback, min, max) {
   const parsed = Number(value);
@@ -23,9 +25,9 @@ function boundedInteger(value, fallback, min, max) {
 
 const COHORT_READY_TIMEOUT_MS = boundedInteger(
   process.env.BLUE_VIRAL_ADB_COHORT_READY_TIMEOUT_MS,
-  240_000,
-  30_000,
   600_000,
+  30_000,
+  3_600_000,
 );
 
 // A shared start barrier for Start All. Every device establishes its UiAutomator2 session
@@ -112,19 +114,36 @@ async function runPostOnce(deviceId, cfg, selectedMediaOrder, appBaseUrl, log) {
 
 async function openTikTokWithTiming(deviceId, flowLabel, log) {
   const startedAt = Date.now();
-  const { openTikTok } = await import("./tiktok-app.mjs");
-  const opened = await openTikTok(deviceId);
+  const opened = await openTikTok(deviceId, {
+    onRecovery: (message) => log(`${flowLabel}: ${message}`),
+  });
   const elapsedSeconds = (Date.now() - startedAt) / 1_000;
   if (opened && elapsedSeconds >= 5) log(`${flowLabel}: TikTok พร้อมใน ${elapsedSeconds.toFixed(1)} วิ`);
   return opened;
+}
+
+async function prepareTikTokFlow(deviceId, flowLabel, log) {
+  for (let attempt = 1; attempt <= TIKTOK_FLOW_START_ATTEMPTS; attempt += 1) {
+    if (isStopRequested(deviceId)) return false;
+    await cleanupDevice(deviceId);
+    if (await openTikTokWithTiming(deviceId, flowLabel, log)) return true;
+
+    // openTikTok already performs one in-launch recovery. If that whole launch still fails,
+    // terminate TikTok once more and restart this Flow from its cleanup step, as requested.
+    await forceStopTikTok(deviceId);
+    if (attempt < TIKTOK_FLOW_START_ATTEMPTS) {
+      log(`${flowLabel}: เปิด TikTok ไม่สำเร็จ — force-stop แล้วเริ่ม Flow ใหม่ (${attempt + 1}/${TIKTOK_FLOW_START_ATTEMPTS})`);
+    }
+  }
+  log(`${flowLabel}: เปิด TikTok ไม่สำเร็จหลังเริ่ม Flow ใหม่`);
+  return false;
 }
 
 async function runF1Once(deviceId, cfg, log) {
   for (let round = 0; round < cfg.rounds; round += 1) {
     if (isStopRequested(deviceId)) return;
     log(`F1: รอบที่ ${round + 1}/${cfg.rounds}`);
-    await cleanupDevice(deviceId);
-    if (!(await openTikTokWithTiming(deviceId, "F1", log))) { log("F1: เปิด TikTok ไม่สำเร็จ"); return; }
+    if (!(await prepareTikTokFlow(deviceId, "F1", log))) return;
     if (cfg.f1WarmupMinutes > 0) {
       await warmupFeed(deviceId, { minutes: cfg.f1WarmupMinutes, minWatchSeconds: cfg.f1MinWatchSeconds, maxWatchSeconds: cfg.f1MaxWatchSeconds, log });
     }
@@ -143,8 +162,7 @@ async function runF2Once(deviceId, cfg, log) {
   for (let round = 0; round < cfg.flow2Rounds; round += 1) {
     if (isStopRequested(deviceId)) return;
     log(`F2: รอบที่ ${round + 1}/${cfg.flow2Rounds}`);
-    await cleanupDevice(deviceId);
-    if (!(await openTikTokWithTiming(deviceId, "F2", log))) { log("F2: เปิด TikTok ไม่สำเร็จ"); return; }
+    if (!(await prepareTikTokFlow(deviceId, "F2", log))) return;
     if (cfg.flow2WarmupMinutes > 0) {
       await warmupFeed(deviceId, { minutes: cfg.flow2WarmupMinutes, minWatchSeconds: cfg.flow2MinWatchSeconds, maxWatchSeconds: cfg.flow2MaxWatchSeconds, log });
     }

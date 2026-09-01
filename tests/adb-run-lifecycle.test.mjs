@@ -34,6 +34,21 @@ test("ADB terminal runs unlock Start immediately and the UI reconciles backend s
   assert.match(bridge, /if \(isDeviceRunning\(deviceId\)\) \{[\s\S]*?requestDeviceStop\(deviceId\)/);
 });
 
+test("ADB restarts the current Flow after TikTok still fails to open", async () => {
+  const [runService, postFlow] = await Promise.all([
+    source("../bridge/adb-automation/run-service.mjs"),
+    source("../bridge/adb-automation/flows/post-flow.mjs"),
+  ]);
+  assert.match(runService, /TIKTOK_FLOW_START_ATTEMPTS = 2/);
+  assert.match(runService, /await forceStopTikTok\(deviceId\)/);
+  assert.match(runService, /force-stop แล้วเริ่ม Flow ใหม่/);
+  assert.match(runService, /prepareTikTokFlow\(deviceId, "F1", log\)/);
+  assert.match(runService, /prepareTikTokFlow\(deviceId, "F2", log\)/);
+  assert.match(postFlow, /for \(let attempt = 1; attempt <= 2; attempt \+= 1\)/);
+  assert.match(postFlow, /await forceStopTikTok\(deviceId\)/);
+  assert.match(postFlow, /Post: เปิด TikTok ไม่สำเร็จ — force-stop แล้วเริ่ม Flow ใหม่/);
+});
+
 test("ADB logs keep polling after the Bridge ring buffer reaches its cap", () => {
   const before = Array.from({ length: 500 }, (_, index) => ({
     at: new Date(index).toISOString(),

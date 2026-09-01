@@ -48,6 +48,24 @@ test("stale Direct API session re-harvests once and then validates credits", asy
   assert.equal(probeCount, 2);
 });
 
+test("free Flow video model allows a signed-in account with zero credits", async () => {
+  const readiness = await ensureRunnerSessionReady(valid({
+    requireCredits: false,
+    credits: async () => ({ authenticated: true, remainingCredits: 0, freshness: "live" }),
+  }));
+  assert.equal(readiness.ready, true);
+  assert.equal(readiness.creditStatus.remainingCredits, 0);
+});
+
+test("free Flow video model ignores credit endpoint failure after session verification", async () => {
+  const readiness = await ensureRunnerSessionReady(valid({
+    requireCredits: false,
+    credits: async () => { throw Object.assign(new Error("zero balance"), { code: "FLOW_CREDIT_EMPTY" }); },
+  }));
+  assert.equal(readiness.ready, true);
+  assert.equal(readiness.creditStatus, null);
+});
+
 for (const [name, credits, code] of [
   ["null credit", { authenticated: true, remainingCredits: null }, "FLOW_CREDIT_UNAVAILABLE"],
   ["zero credit", { authenticated: true, remainingCredits: 0 }, "FLOW_CREDIT_EMPTY"],

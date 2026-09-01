@@ -581,7 +581,7 @@ export default function CreateProjectClient() {
                     type="button"
                     className={`cp-model-menu-item ${form.videoModel === "veo_3_1_r2v_lite_low_priority" ? "on" : ""}`}
                     onClick={() => { update("videoModel", "veo_3_1_r2v_lite_low_priority"); setModelMenuOpen(false); }}
-                    title="ฟรีสำหรับบัญชี SERVICE_TIER_ADVANCED แต่คิวประมวลผลช้ากว่า"
+                    title="ฟรีสำหรับบัญชี Google Ultra แต่คิวประมวลผลช้ากว่า"
                   ><Video size={14} />Veo 3.1 · Lite <small>ฟรี</small></button>
                   {COMING_SOON_VIDEO_MODELS.map((label) => <button key={label} type="button" className="cp-model-menu-item disabled" disabled title="เร็วๆ นี้">
                     <Video size={14} />{label}<small>เร็วๆ นี้</small>
@@ -609,7 +609,7 @@ export default function CreateProjectClient() {
                         : `ภาพตัวละครและ Storyboard ฟรีด้วย NARWHAL · วิดีโอแต่ละฉากใช้ ${variant.credits} เครดิต`;
                     }
                     if (form.videoModel === "veo_3_1_r2v_lite_low_priority") {
-                      return "ภาพตัวละครและ Storyboard ฟรีด้วย NARWHAL · วิดีโอฟรีสำหรับบัญชี SERVICE_TIER_ADVANCED แต่คิวประมวลผลช้ากว่าปกติ";
+                      return "ภาพตัวละครและ Storyboard ฟรีด้วย NARWHAL · วิดีโอฟรีสำหรับบัญชี Google Ultra แต่คิวประมวลผลช้ากว่าปกติ";
                     }
                     if (form.videoModel === "veo_3_1_r2v_lite") {
                       return "ภาพตัวละครและ Storyboard ฟรีด้วย NARWHAL · วิดีโอคิดค่าใช้จ่ายตามบัญชี Flow (คิวประมวลผลปกติ ไม่ลดความสำคัญ)";

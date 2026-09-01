@@ -3,6 +3,7 @@
   globalThis.__blueViralTikTokPublisher = true;
 
   const MESSAGE_TYPE = "blueviral.tiktok.publish";
+  const PAGE_LOCK_ATTRIBUTE = "data-blue-viral-tiktok-publish-lock";
   const SELECTORS = {
     file: 'input[type="file"]',
     caption: '.public-DraftEditor-content, div[contenteditable="true"][data-e2e*="caption" i]',
@@ -55,11 +56,131 @@
     return tags;
   }
 
+  // TikTok's DraftJS caption editor runs a hashtag plugin that re-scans "#" tokens after a
+  // programmatic edit and REPLAYS the trailing hashtag run a beat later (asynchronously). The
+  // body carries no "#", so only the tag run comes back doubled - a five-tag caption lands as
+  // "…#a #b#a #b" while TikTok's own character counter still reports the single-copy length.
+  // Matching is separator-agnostic on purpose: the replayed copy is usually jammed straight
+  // onto the last tag with no space, and DraftJS can leave NBSP/zero-width glue between tokens.
+  const TAG_GLUE = /[\s\u00a0\u200b-\u200d\ufeff]/;
+
+  // The "#a #b …" run of the caption. composeCaption now puts it at the FRONT precisely so the
+  // text does not end in a hashtag - the plugin replays the run it finds at the end, and prose
+  // gives it nothing to copy. The trailing form is still matched as a fallback: a caller can
+  // hand over a caption that was written the old way, or a body that happens to end in a tag.
+  function hashtagRun(value) {
+    const full = String(value || "");
+    const leading = full.match(/^(#[^\s#]+(?:\s+#[^\s#]+)*)(?:\s|$)/);
+    if (leading) return leading[1];
+    const trailing = full.match(/(?:^|\s)(#[^\s#]+(?:\s+#[^\s#]+)*)\s*$/);
+    return trailing ? trailing[1] : "";
+  }
+
+  // Read the editor as one string plus a map back to its text nodes, so a replayed run can be
+  // located by character offset and removed with a DOM Range. `probe` folds NBSP to a space and
+  // drops zero-width glue - DraftJS re-renders spacing as it likes, and the replayed copy is
+  // usually jammed onto the last tag - while `map` keeps every probe index pointing at the real
+  // offset it came from.
+  function readEditorText(editor) {
+    const nodes = [];
+    let raw = "";
+    let probe = "";
+    const map = [];
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      nodes.push({ node, start: raw.length });
+      for (const character of node.data) {
+        if (/[\s\u00a0]/.test(character)) {
+          probe += " ";
+          map.push(raw.length);
+        } else if (!/[\u200b-\u200d\ufeff]/.test(character)) {
+          probe += character;
+          map.push(raw.length);
+        }
+        raw += character;
+      }
+    }
+    return { nodes, raw, probe, map };
+  }
+
+  // Character span of the extra copies of `run`, in raw offsets, or null when the editor holds
+  // a single clean copy. Both layouts are covered: a copy jammed straight onto the first run
+  // (what a trailing tag list gets), and a copy appended after the body (what a LEADING tag
+  // list would get). Deleting starts right after the last kept character so the glue the
+  // replay was jammed on goes with it.
+  function replayedRunSpan({ raw, probe, map }, run) {
+    if (!run) return null;
+    const start = probe.indexOf(run);
+    if (start === -1) return null;
+    let cursor = start + run.length;
+    let end = cursor;
+    for (;;) {
+      let next = cursor;
+      while (next < probe.length && TAG_GLUE.test(probe[next])) next += 1;
+      if (probe.slice(next, next + run.length) !== run) break;
+      cursor = next + run.length;
+      end = cursor;
+    }
+    if (end > start + run.length) {
+      const from = map[start + run.length - 1] + 1;
+      const to = end >= probe.length ? raw.length : map[end];
+      return to > from ? { from, to } : null;
+    }
+    // A second copy sitting at the very end, past the body.
+    const last = probe.lastIndexOf(run);
+    if (last <= start) return null;
+    let after = last + run.length;
+    while (after < probe.length && TAG_GLUE.test(probe[after])) after += 1;
+    if (after < probe.length) return null;
+    let before = last;
+    while (before > 0 && TAG_GLUE.test(probe[before - 1])) before -= 1;
+    if (before <= start + run.length) return null;
+    return { from: map[before - 1] + 1, to: raw.length };
+  }
+
+  // Delete ONLY the replayed characters. The caption TikTok already accepted is left alone:
+  // re-selecting and retyping it is what re-arms the hashtag plugin for another replay.
+  function removeReplayedRun(editor, run) {
+    const reading = readEditorText(editor);
+    const span = replayedRunSpan(reading, run);
+    if (!span) return false;
+    const locate = (offset) => {
+      for (let index = reading.nodes.length - 1; index >= 0; index -= 1) {
+        const entry = reading.nodes[index];
+        if (offset >= entry.start) {
+          return { node: entry.node, offset: Math.min(offset - entry.start, entry.node.data.length) };
+        }
+      }
+      return null;
+    };
+    const from = locate(span.from);
+    const to = locate(span.to);
+    if (!from || !to) return false;
+    const range = document.createRange();
+    range.setStart(from.node, from.offset);
+    range.setEnd(to.node, to.offset);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    editor.focus();
+    document.execCommand("delete", false);
+    return true;
+  }
+
   function composeCaption(caption, hashtags) {
-    const body = String(caption || "").trim();
-    const bodyTags = new Set((body.match(/#[^\s#]+/g) || []).map((tag) => tag.slice(1).toLocaleLowerCase()));
-    const tags = normalizeHashtags(hashtags).filter((tag) => !bodyTags.has(tag.slice(1).toLocaleLowerCase()));
-    return [body, tags.join(" ")].filter(Boolean).join(" ").slice(0, 2_200);
+    const originalBody = String(caption || "").trim();
+    const embeddedTags = originalBody.match(/#[^\s#]+/g) || [];
+    // Keep hashtags in one canonical place. AI/user captions may already contain tags;
+    // remove those tokens from the body, merge them with the dedicated list, deduplicate,
+    // and let normalizeHashtags enforce the hard five-tag maximum.
+    const body = originalBody
+      .replace(/#[^\s#]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const tags = normalizeHashtags([...(hashtags || []), ...embeddedTags]);
+    const hashtagText = tags.join(" ");
+    const bodyLimit = Math.max(0, 2_200 - hashtagText.length - (body && hashtagText ? 1 : 0));
+    return [body.slice(0, bodyLimit).trim(), hashtagText].filter(Boolean).join(" ");
   }
 
   async function fetchMedia(mediaUrl) {
@@ -120,14 +241,52 @@
       "ไม่พบช่องแคปชัน TikTok",
     );
     editor.focus();
-    document.execCommand("selectAll", false);
-    document.execCommand("insertText", false, value);
-    editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
-    await sleep(600);
-    const current = text(editor);
-    if (value && !current.includes(value.slice(0, Math.min(12, value.length)))) {
-      throw new Error("TikTok ไม่ยอมรับแคปชัน กรุณาตรวจหน้าอัปโหลดแล้วกรอกด้วยตนเอง");
+    const normalized = (input) => String(input || "")
+      .replace(/[\u200B-\u200D\uFEFF]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const expected = normalized(value);
+    const current = () => normalized(text(editor));
+    // A retried command must be idempotent. If TikTok already holds the exact caption,
+    // do not type it again.
+    if (current() === expected) return expected;
+
+    // Scope the selection to the caption editor. A document-wide selectAll could leave
+    // TikTok's previous/default caption in its controlled editor and append our text.
+    const selectEditorContents = () => {
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    };
+    editor.focus();
+    selectEditorContents();
+    // The caption is pasted ONCE and never retyped. Selecting the editor contents and
+    // inserting replaces everything in a single native edit, and execCommand("insertText")
+    // already emits the native beforeinput/input sequence TikTok listens for - never dispatch
+    // an extra InputEvent, its plugin reads that as another paste.
+    if (!document.execCommand("insertText", false, value)) {
+      throw new Error("TikTok ไม่ยอมรับการกรอกแคปชัน");
     }
+    // The plugin replays the trailing "#..." run a beat later. Clearing the box and pasting
+    // the caption again only re-arms it for another replay - that is how five tags kept
+    // reaching TikTok as ten - so watch the editor and delete just the replayed characters.
+    const run = hashtagRun(value);
+    let stable = 0;
+    for (let poll = 0; poll < 20; poll += 1) {
+      await sleep(300);
+      if (run) removeReplayedRun(editor, run);
+      if (current() !== expected) {
+        stable = 0;
+        continue;
+      }
+      stable += 1;
+      // Four quiet polls (~1.2s) after the text matches: long enough for a late replay to
+      // show up before the caption is handed to the Post step.
+      if (stable >= 4) return expected;
+    }
+    throw new Error("TikTok วางแคปชันเกินหรือเปลี่ยนข้อความ ระบบจึงหยุดก่อนโพสต์");
   }
 
   function isOn(control) {
@@ -312,35 +471,54 @@
     );
     attachFile(fileInput, file);
     await waitForUploadAccepted();
-    await fillCaption(composeCaption(input.caption, input.hashtags));
+    // TikTok gets exactly the caption the Queue card shows - prose then its hashtags. The
+    // DraftJS plugin's replay of the trailing "#" run is undone inside fillCaption instead of
+    // being avoided by dropping the tags.
+    const submittedCaption = composeCaption(input.caption, input.hashtags);
+    await fillCaption(submittedCaption);
     const steps = ["upload", "caption"];
     const disclosure = await applyDisclosure(input.settings || {});
     if (disclosure.length) steps.push(...disclosure);
 
     if (finalize === "prepare") {
-      return { ok: true, prepared: true, posted: false, scheduled: false, steps, note: "upload prepared — review and finish" };
+      return { ok: true, prepared: true, posted: false, scheduled: false, steps, submittedCaption, note: "upload prepared — review and finish" };
     }
     if (finalize === "schedule") {
       await schedulePost(input.scheduleAt);
-      return { ok: true, prepared: true, posted: false, scheduled: true, steps: [...steps, "schedule"], note: "scheduled" };
+      return { ok: true, prepared: true, posted: false, scheduled: true, steps: [...steps, "schedule"], submittedCaption, note: "scheduled" };
     }
 
     const postButton = await waitForEnabledPost();
+    // The button enabling is not the same as TikTok being ready: clicking the instant it goes
+    // live posted too early. Hold 3s, then confirm it is still enabled before committing.
+    await sleep(3_000);
+    if (!enabled(postButton)) await waitForEnabledPost();
     postButton.click();
     await confirmPostIfShown();
     const posted = await verifyPublished();
     if (!posted) throw new Error("กด Post แล้ว แต่ยังยืนยันไม่ได้ว่า TikTok เผยแพร่สำเร็จ");
-    return { ok: true, prepared: true, posted: true, scheduled: false, steps: [...steps, "post"], note: "posted to TikTok" };
+    return { ok: true, prepared: true, posted: true, scheduled: false, steps: [...steps, "post"], submittedCaption, note: "posted to TikTok" };
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type !== MESSAGE_TYPE) return;
+    // Manifest injection and fallback executeScript can overlap while the page starts.
+    // A DOM lock is visible to every isolated listener, so only one can fill this page.
+    const pageRoot = document.documentElement;
+    if (pageRoot?.hasAttribute(PAGE_LOCK_ATTRIBUTE)) return;
+    const lockToken = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    pageRoot?.setAttribute(PAGE_LOCK_ATTRIBUTE, lockToken);
     publish(message)
       .then(sendResponse)
       .catch((error) => sendResponse({
         ok: false,
         error: error instanceof Error ? error.message : "TikTok Web publish failed",
-      }));
+      }))
+      .finally(() => {
+        if (pageRoot?.getAttribute(PAGE_LOCK_ATTRIBUTE) === lockToken) {
+          pageRoot.removeAttribute(PAGE_LOCK_ATTRIBUTE);
+        }
+      });
     return true;
   });
 })();

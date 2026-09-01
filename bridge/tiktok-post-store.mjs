@@ -29,12 +29,24 @@ function safeText(value, length = 160) {
   return String(value || "").trim().slice(0, length);
 }
 
+function extensionRole(value) {
+  const role = safeText(value, 20).toLowerCase();
+  return role === "main" || role === "tiktok" ? role : "";
+}
+
+function roleScore(role) {
+  if (role === "main") return 2;
+  if (role === "tiktok") return 1;
+  return 0;
+}
+
 export function normalizeTikTokAccount(value = {}) {
   const installId = safeText(value.installId, 128);
   if (!installId) return null;
   const uniqueId = safeText(value.uniqueId, 128).replace(/^@/, "");
   return {
     installId,
+    extensionRole: extensionRole(value.extensionRole),
     profileLabel: safeText(value.profileLabel, 80) || `Chrome ${installId.slice(-4)}`,
     uniqueId,
     nickname: safeText(value.nickname, 120) || uniqueId || `TikTok ${installId.slice(-4)}`,
@@ -45,6 +57,42 @@ export function normalizeTikTokAccount(value = {}) {
     connected: Boolean(value.connected),
     scannedAt: safeText(value.scannedAt, 40) || new Date().toISOString(),
   };
+}
+
+// A TikTok account can be visible through both Extension types when the user installs the
+// Main Extension in one Chrome profile and the Support Extension in another. The handle
+// is the account identity; for the same handle Main wins, then the newest scan wins within
+// the same role. Accounts whose handle cannot be read remain separate by installId.
+export function dedupeTikTokAccounts(values = []) {
+  const byInstallId = new Map();
+  for (const value of values) {
+    const account = normalizeTikTokAccount(value);
+    if (!account) continue;
+    const prior = byInstallId.get(account.installId);
+    if (!prior || String(account.scannedAt).localeCompare(String(prior.scannedAt)) >= 0) {
+      byInstallId.set(account.installId, account);
+    }
+  }
+  const unidentified = [];
+  const byHandle = new Map();
+  for (const account of byInstallId.values()) {
+    const handle = account.uniqueId.toLocaleLowerCase();
+    if (!handle) {
+      unidentified.push(account);
+      continue;
+    }
+    const prior = byHandle.get(handle);
+    const better = !prior
+      || Number(account.connected) > Number(prior.connected)
+      || (Number(account.connected) === Number(prior.connected)
+        && roleScore(account.extensionRole) > roleScore(prior.extensionRole))
+      || (Number(account.connected) === Number(prior.connected)
+        && roleScore(account.extensionRole) === roleScore(prior.extensionRole)
+        && String(account.scannedAt).localeCompare(String(prior.scannedAt)) > 0);
+    if (better) byHandle.set(handle, account);
+  }
+  return [...byHandle.values(), ...unidentified]
+    .sort((left, right) => String(right.scannedAt).localeCompare(String(left.scannedAt)));
 }
 
 export function listTikTokAccounts() {
@@ -65,15 +113,23 @@ export function saveTikTokAccounts(values = []) {
     // page still rehydrating) returns empty uniqueId/avatar. Merging that as-is wiped the
     // handle and avatar the card was already showing and, worse, made the Queue's
     // "locked to @handle" guard fail against its own account. Keep what we already knew.
-    byInstallId.set(next.installId, {
+    const merged = {
       ...prior,
       ...next,
+      extensionRole: next.extensionRole || prior?.extensionRole || "",
       uniqueId: next.uniqueId || prior?.uniqueId || "",
       nickname: next.uniqueId ? next.nickname : (prior?.uniqueId ? prior.nickname : next.nickname),
       avatar: next.avatar || prior?.avatar || "",
-    });
+    };
+    byInstallId.set(merged.installId, merged);
   }
-  const rows = [...byInstallId.values()].slice(0, 24);
+  const rows = dedupeTikTokAccounts([...byInstallId.values()]).slice(0, 24);
+  writeJson(accountsFile, rows);
+  return rows;
+}
+
+export function replaceTikTokAccounts(values = []) {
+  const rows = dedupeTikTokAccounts(values).slice(0, 24);
   writeJson(accountsFile, rows);
   return rows;
 }

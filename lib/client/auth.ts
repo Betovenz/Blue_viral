@@ -51,7 +51,7 @@ export async function login(username: string, password: string): Promise<{ ok: t
     persistSession(payload.token, payload.user);
     return { ok: true, user: payload.user };
   } catch {
-    return { ok: false, error: "เชื่อมต่อ Local Bridge ไม่ได้ — เปิด Blue Viral ผ่าน electron.bat แล้วหรือยัง?" };
+    return { ok: false, error: "ระบบภายใน Blue Viral ยังไม่พร้อม กรุณาปิดโปรแกรมแล้วเปิดใหม่ จากนั้นลองเข้าสู่ระบบอีกครั้ง" };
   }
 }
 

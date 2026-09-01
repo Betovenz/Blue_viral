@@ -96,7 +96,7 @@ function compatibleHealth(payload) {
     && expectedExtensionVersion === chrome.runtime.getManifest().version;
 }
 
-async function healthOk(port) {
+async function healthInfo(port) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 900);
   try {
@@ -106,10 +106,16 @@ async function healthOk(port) {
       credentials: "omit",
       signal: controller.signal,
     });
-    if (!response.ok) return false;
-    return compatibleHealth(await response.json());
+    if (!response.ok) return null;
+    const payload = await response.json();
+    if (!compatibleHealth(payload)) return null;
+    const startedAt = Date.parse(String(payload.startedAt || ""));
+    return {
+      port,
+      startedAt: Number.isFinite(startedAt) ? startedAt : 0,
+    };
   } catch {
-    return false;
+    return null;
   } finally {
     clearTimeout(timeout);
   }
@@ -117,14 +123,20 @@ async function healthOk(port) {
 
 export async function discoverPort() {
   const known = await storedPort();
-  if (known !== null && (await healthOk(known))) return known;
-
   const candidates = [];
   for (let port = DEFAULT_PORT; port <= DEFAULT_PORT + PORT_SCAN_SPAN; port += 1) {
-    if (port !== known) candidates.push(port);
+    candidates.push(port);
   }
-  const matches = await Promise.all(candidates.map(async (port) => ((await healthOk(port)) ? port : null)));
-  const found = matches.find((port) => port !== null) ?? null;
+  const matches = (await Promise.all(candidates.map(healthInfo))).filter(Boolean);
+  // More than one Blue Viral instance can be running on different ports. The Extension
+  // must follow the instance that was opened most recently (normally the Portable the user
+  // is looking at), rather than staying pinned to a healthy but older saved Bridge port.
+  matches.sort((left, right) => (
+    right.startedAt - left.startedAt
+    || Number(right.port === known) - Number(left.port === known)
+    || left.port - right.port
+  ));
+  const found = matches[0]?.port ?? null;
   if (found !== null) {
     try {
       await chrome.storage.local.set({ port: found });

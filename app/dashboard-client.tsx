@@ -493,7 +493,7 @@ export default function DashboardClient() {
   const runNext = async () => {
     if (!extensionConnected) throw new Error("Extension is not connected to Local Bridge");
     const preflightResponse = await localBridgeFetch("/api/runner/preflight", { method: "POST" });
-    const preflight = await preflightResponse.json() as { ok?: boolean; data?: { ready?: boolean; video?: { grokImageProvider?: "google-flow" | "grok" } }; error?: string };
+    const preflight = await preflightResponse.json() as { ok?: boolean; data?: { ready?: boolean; video?: { grokImageProvider?: "google-flow" | "grok"; videoModel?: string; creditRequired?: boolean } }; error?: string };
     if (!preflightResponse.ok || preflight.ok !== true || preflight.data?.ready !== true) {
       throw new Error(preflight.error || "Flow account/Extension preflight failed");
     }
@@ -505,6 +505,8 @@ export default function DashboardClient() {
           queueItemIds: queueItems.map((item) => item.id),
           provider: queueItems[0].provider,
           grokImageProvider: preflight.data?.video?.grokImageProvider,
+          videoModel: preflight.data?.video?.videoModel,
+          creditRequired: preflight.data?.video?.creditRequired,
         }),
       });
       const payload = await response.json() as { ok?: boolean; error?: string };
@@ -719,7 +721,7 @@ export default function DashboardClient() {
           </label>
           <label>
             <span>อารมณ์ภาพยนตร์</span>
-            <select value={autoPlayMood} onChange={(event) => setAutoPlayMood(event.target.value)}>
+            <select className="bv2-autoplay-select" value={autoPlayMood} onChange={(event) => setAutoPlayMood(event.target.value)}>
               <option value="random">สุ่มอารมณ์</option>
               {CINEMATIC_MOODS.filter((mood) => mood !== "อื่นๆ").map((mood) => <option key={mood} value={mood}>{mood}</option>)}
             </select>

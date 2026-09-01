@@ -490,6 +490,10 @@ test("WebSocket origin validation is fail-closed to the stable extension id", ()
       true,
     );
     assert.equal(
+      isAllowedExtensionOrigin(`chrome-extension://${securityTesting.DEFAULT_TIKTOK_EXTENSION_ID}`),
+      true,
+    );
+    assert.equal(
       isAllowedExtensionOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
       false,
     );
@@ -503,7 +507,7 @@ test("WebSocket origin validation is fail-closed to the stable extension id", ()
 });
 
 test("manifest key deterministically matches the Bridge extension allowlist id", async () => {
-  const manifest = JSON.parse(await readFile(new URL("../extension/manifest.json", import.meta.url), "utf8"));
+  const manifest = JSON.parse(await readFile(new URL("../Main Extension/manifest.json", import.meta.url), "utf8"));
   const digest = createHash("sha256")
     .update(Buffer.from(manifest.key, "base64"))
     .digest("hex")
@@ -514,10 +518,20 @@ test("manifest key deterministically matches the Bridge extension allowlist id",
   assert.equal(extensionId, securityTesting.DEFAULT_EXTENSION_ID);
 });
 
+test("TikTok Sub manifest key deterministically matches its strict Bridge allowlist id", async () => {
+  const manifest = JSON.parse(await readFile(new URL("../Support Extension/manifest.json", import.meta.url), "utf8"));
+  const digest = createHash("sha256")
+    .update(Buffer.from(manifest.key, "base64"))
+    .digest("hex")
+    .slice(0, 32);
+  const extensionId = [...digest].map((char) => "abcdefghijklmnop"[Number.parseInt(char, 16)]).join("");
+  assert.equal(extensionId, securityTesting.DEFAULT_TIKTOK_EXTENSION_ID);
+});
+
 test("Extension popup uses unambiguous Connected and Offline labels", async () => {
   const [popupHtml, popupScript] = await Promise.all([
-    readFile(new URL("../extension/src/popup/popup.html", import.meta.url), "utf8"),
-    readFile(new URL("../extension/src/popup/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../Main Extension/src/popup/popup.html", import.meta.url), "utf8"),
+    readFile(new URL("../Main Extension/src/popup/popup.js", import.meta.url), "utf8"),
   ]);
   assert.match(popupHtml, /Blue Viral Main Extension/);
   assert.match(popupHtml, /icons\/blue-viral-48\.png/);
@@ -789,9 +803,9 @@ test("Character Generate auto-bootstraps a missing account once without Dashboar
 
 test("extension Flow auth is cookie-source-of-truth with exact capture action and narrow cookie names", async () => {
   const [manifestText, protocol, background] = await Promise.all([
-    readFile(new URL("../extension/manifest.json", import.meta.url), "utf8"),
-    readFile(new URL("../extension/src/lib/protocol.js", import.meta.url), "utf8"),
-    readFile(new URL("../extension/src/background.js", import.meta.url), "utf8"),
+    readFile(new URL("../Main Extension/manifest.json", import.meta.url), "utf8"),
+    readFile(new URL("../Main Extension/src/lib/protocol.js", import.meta.url), "utf8"),
+    readFile(new URL("../Main Extension/src/background.js", import.meta.url), "utf8"),
   ]);
   const manifest = JSON.parse(manifestText);
   assert.ok(manifest.permissions.includes("cookies"));

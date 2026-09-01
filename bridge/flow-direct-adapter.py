@@ -355,8 +355,7 @@ async def run(payload):
         labs_module = sys.modules.get("triple_bot_app.labs")
         credit_urls = tuple(getattr(labs_module, "CREDIT_URLS", ()))
         api_key = str(getattr(labs_module, "LABS_API_KEY", "") or "").strip()
-        find_credit = getattr(labs_module, "find_credit", None)
-        if not credit_urls or not api_key or not callable(find_credit):
+        if not credit_urls or not api_key:
             raise RuntimeError("External Flow credit lookup contract is unavailable")
 
         def fetch_credit():
@@ -366,7 +365,14 @@ async def run(payload):
                     parsed = urllib.parse.urlsplit(str(raw_url))
                     if parsed.scheme != "https" or parsed.hostname != "aisandbox-pa.googleapis.com" or parsed.path != "/v1/credits":
                         continue
-                    query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                    # CREDIT_URLS from the reference already carries a key today. Replace it
+                    # instead of appending a second `key` query parameter: Google rejects the
+                    # duplicated-key request even though the Flow session itself is valid.
+                    query = [
+                        (name, value)
+                        for name, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                        if name.lower() != "key"
+                    ]
                     query.append(("key", api_key))
                     url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), ""))
                     request = urllib.request.Request(url, headers={
@@ -380,15 +386,25 @@ async def run(payload):
                     if len(body) > 1024 * 1024:
                         raise RuntimeError("Google Flow credit response is too large")
                     response_payload = json.loads(body.decode("utf-8", errors="strict"))
-                    credit = find_credit(response_payload)
-                    if credit is None or int(credit) < 0:
-                        raise RuntimeError("Google Flow did not return remaining credits")
-                    subscription_credit = response_payload.get("subscriptionCredits") if isinstance(response_payload, dict) else None
-                    if subscription_credit is not None and (not isinstance(subscription_credit, (int, float)) or int(subscription_credit) < 0):
+                    if not isinstance(response_payload, dict):
+                        raise RuntimeError("Google Flow credit response is not an object")
+                    # The public balance is defined by the top-level `credits` field. A valid
+                    # response with that field omitted means zero; do not deep-search another
+                    # numeric field and accidentally report a tier/quota value as the balance.
+                    credit = response_payload.get("credits", 0)
+                    if credit is None:
+                        credit = 0
+                    if isinstance(credit, bool) or not isinstance(credit, (int, float)) or int(credit) < 0:
+                        raise RuntimeError("Google Flow returned invalid credits")
+                    subscription_credit = response_payload.get("subscriptionCredits")
+                    if subscription_credit is not None and (isinstance(subscription_credit, bool) or not isinstance(subscription_credit, (int, float)) or int(subscription_credit) < 0):
                         raise RuntimeError("Google Flow returned invalid subscription credits")
                     return {
                         "credits": int(credit),
                         "subscriptionCredits": int(subscription_credit) if subscription_credit is not None else None,
+                        "userPaygateTier": str(response_payload.get("userPaygateTier") or "").strip() or None,
+                        "sku": str(response_payload.get("sku") or "").strip() or None,
+                        "serviceTier": str(response_payload.get("serviceTier") or "").strip() or None,
                     }
                 except urllib.error.HTTPError as exc:
                     if exc.code in (401, 403):

@@ -11,7 +11,7 @@ import { DataError } from "./errors";
 import { createId } from "./ids";
 import { serializeQueueItem } from "./serialization";
 import { buildProjectScenePrompts } from "@/lib/pipeline/project-prompts";
-import { assertStoryboardVideoCompatibility, LEGACY_VIDEO_MODEL, resolveVideoConfig } from "@/lib/pipeline/video-models.js";
+import { assertStoryboardVideoCompatibility, isCreditFreeFlowVideoModel, LEGACY_VIDEO_MODEL, resolveVideoConfig } from "@/lib/pipeline/video-models.js";
 import { advanceStepRetry } from "@/lib/pipeline/retry-policy.mjs";
 import { resolveCareerSceneBriefs } from "@/lib/pipeline/scene-plan.mjs";
 import { pickCareerDialogues } from "@/lib/data/career-dialogue-library.js";
@@ -424,13 +424,19 @@ function queueRuntimeContractFromRow(row: { provider: string; snapshotJson: stri
   if (row.provider === "grok") {
     if (Number(runtime.grokWorkflowVersion) !== 1) throw new DataError(409, "WORKFLOW_VERSION_UNSUPPORTED", "Queue snapshot must be recreated for Grok Image-to-Video workflow");
     const grokImageProvider = runtime.grokImageProvider === "google-flow" || content.grokImageProvider === "google-flow" ? "google-flow" : "grok";
-    return { provider: "grok", videoModel: "grok_imagine_10s", durationSeconds: 10, grokImageProvider, videoPromptMode };
+    return { provider: "grok", videoModel: "grok_imagine_10s", durationSeconds: 10, grokImageProvider, videoPromptMode, creditRequired: false };
   }
   if (Number(runtime.sharedCharacterWorkflowVersion) !== 3) {
     throw new DataError(409, "WORKFLOW_VERSION_UNSUPPORTED", "Queue snapshot must be recreated for the shared Character workflow");
   }
   try {
-    return { provider: "google-flow", videoPromptMode, ...resolveVideoConfig(runtime.videoModel ? runtime : content, { missingModel: LEGACY_VIDEO_MODEL }) };
+    const video = resolveVideoConfig(runtime.videoModel ? runtime : content, { missingModel: LEGACY_VIDEO_MODEL });
+    return {
+      provider: "google-flow",
+      videoPromptMode,
+      ...video,
+      creditRequired: !isCreditFreeFlowVideoModel(video.videoModel),
+    };
   } catch (error) {
     throw new DataError(400, error?.code || "VIDEO_MODEL_INVALID", error instanceof Error ? error.message : "Video model is invalid");
   }
@@ -451,6 +457,7 @@ export async function peekNextQueueRuntimeContract() {
   return {
     ...first,
     batchSize: contracts.length,
+    creditRequired: contracts.some((contract) => contract.creditRequired !== false),
     videoPromptMode: contracts.some((contract) => contract.videoPromptMode === "api-assisted") ? "api-assisted" : "local-template",
   };
 }

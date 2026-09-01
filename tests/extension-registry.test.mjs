@@ -9,7 +9,9 @@ process.env.BLUE_VIRAL_EXTENSION_PROFILES_FILE = path.join(root, "profiles.json"
 
 const {
   EXPECTED_EXTENSION_VERSION,
+  EXPECTED_TIKTOK_EXTENSION_VERSION,
   REQUIRED_FLOW_CAPABILITIES,
+  REQUIRED_TIKTOK_CAPABILITIES,
   extensionCompatibility,
   extensionProfiles,
   extensionProfilesWithLocation,
@@ -56,6 +58,25 @@ test("exact protocol 4 capabilities are compatible", () => {
   assert.deepEqual(meta.unexpectedCapabilities, []);
   assert.deepEqual(meta.duplicateCapabilities, []);
   assert.equal(meta.malformedCapabilities, false);
+});
+
+test("Main and Support Extension contracts are isolated by role", async () => {
+  const mainSocket = { readyState: 1 };
+  const tiktokSocket = { readyState: 1 };
+  registerExtension(mainSocket, { ...baseHello, installId: "main-role-install" });
+  registerExtension(tiktokSocket, {
+    installId: "tiktok-role-install",
+    profileLabel: "TikTok QA",
+    extensionRole: "tiktok",
+    version: EXPECTED_TIKTOK_EXTENSION_VERSION,
+    protocolVersion: 4,
+    capabilities: [...REQUIRED_TIKTOK_CAPABILITIES],
+  });
+  assert.equal(extensionCompatibility("main").active.installId, "main-role-install");
+  assert.equal(extensionCompatibility("tiktok").active.installId, "tiktok-role-install");
+  assert.equal((await waitForExtension("", { role: "tiktok" })).socket, tiktokSocket);
+  unregisterExtension(mainSocket);
+  unregisterExtension(tiktokSocket);
 });
 
 test("missing capability is incompatible and leaves queue unclaimed", () => {

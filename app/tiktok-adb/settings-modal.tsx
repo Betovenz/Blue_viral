@@ -2,12 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Check, Clock3, FolderOpen, Images, Pin, Play, RefreshCw, Settings as SettingsIcon } from "lucide-react";
+import { localAdbBridgeBaseUrl, localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
 import { ConfirmModal, ModalFrame, VideoModal } from "../shared-modals";
 import { fetchSchedule, fetchUsedMediaMap, saveSchedule } from "./adb-post-api";
 import { readDeviceSettings, writeDeviceSettings } from "./device-settings-store";
 import styles from "./tiktok-adb.module.css";
-
-const ADB_BRIDGE_URL = "http://127.0.0.1:23480";
 
 type ResultRow = {
   id: string;
@@ -90,14 +89,17 @@ export function SettingsModal({
     setLoadingLibrary(true);
     setLibraryError("");
     try {
-      const res = await fetch(`${ADB_BRIDGE_URL}/browse-folder?path=${encodeURIComponent(folderPath)}`, { signal: AbortSignal.timeout(6000) });
+      const [res, adbBaseUrl] = await Promise.all([
+        localAdbBridgeFetch(`/browse-folder?path=${encodeURIComponent(folderPath)}`, { signal: AbortSignal.timeout(6000) }),
+        localAdbBridgeBaseUrl(),
+      ]);
       const payload = (await res.json()) as { ok?: boolean; files?: { name: string; path: string; sizeBytes: number }[]; error?: string };
       if (!payload.ok) throw new Error(payload.error || "สแกนโฟลเดอร์ไม่สำเร็จ");
       setLibrary((payload.files || []).map((file) => ({
         id: file.path,
         title: file.name,
         meta: formatBytes(file.sizeBytes),
-        previewSource: `${ADB_BRIDGE_URL}/media?path=${encodeURIComponent(file.path)}`,
+        previewSource: `${adbBaseUrl}/media?path=${encodeURIComponent(file.path)}`,
       })));
       onLog(`Settings: สแกนโฟลเดอร์ ${folderPath} — พบ ${payload.files?.length || 0} วิดีโอ`);
     } catch (reason) {
@@ -119,7 +121,7 @@ export function SettingsModal({
   async function pickFolder() {
     setPickingFolder(true);
     try {
-      const res = await fetch(`${ADB_BRIDGE_URL}/pick-folder`, { signal: AbortSignal.timeout(5 * 60 * 1000) });
+      const res = await localAdbBridgeFetch("/pick-folder", { signal: AbortSignal.timeout(5 * 60 * 1000) });
       const payload = (await res.json()) as { ok?: boolean; path?: string; error?: string };
       if (!payload.ok || !payload.path) return;
       setFolderInputValue(payload.path);

@@ -11,6 +11,10 @@ export type FlowAccountStatusSnapshot = {
   sessionState: "authenticated" | "needs_login" | "login_required" | "expired" | "offline" | "unsupported" | "unavailable";
   accountIdentifier: string | null;
   remainingCredits: number | null;
+  subscriptionCredits: number | null;
+  userPaygateTier: string | null;
+  sku: string | null;
+  serviceTier: string | null;
   checkedAt: string | null;
   freshness: "live" | "cached" | "unavailable";
 };
@@ -18,7 +22,7 @@ export type FlowAccountStatusSnapshot = {
 const INITIAL = normalizeFlowAccountStatus(null, "checking") as FlowAccountStatusSnapshot;
 let snapshot = INITIAL;
 let timer: ReturnType<typeof setInterval> | null = null;
-let requestInFlight = false;
+let requestInFlight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
 function publish(next: FlowAccountStatusSnapshot) {
@@ -26,11 +30,8 @@ function publish(next: FlowAccountStatusSnapshot) {
   listeners.forEach((listener) => listener());
 }
 
-export async function refreshFlowAccountStatus(event?: Event, forceRefresh = false) {
-  if (requestInFlight) return;
-  requestInFlight = true;
+async function performFlowAccountRefresh(force: boolean) {
   try {
-    const force = forceRefresh || event?.type === "focus" || event?.type === "visibilitychange" || event?.type === "blue-viral:generation-completed";
     const response = await localBridgeFetch(`/api/flow/account-status${force ? "?refresh=1" : ""}`, { cache: "no-store" });
     if (!response.ok) throw new Error("Flow account status unavailable");
     const payload = await response.json() as { ok?: boolean; data?: unknown };
@@ -38,9 +39,23 @@ export async function refreshFlowAccountStatus(event?: Event, forceRefresh = fal
     publish(normalizeFlowAccountStatus(payload.data) as FlowAccountStatusSnapshot);
   } catch {
     publish(normalizeFlowAccountStatus({ connected: false, authenticated: false, sessionState: "offline" }) as FlowAccountStatusSnapshot);
-  } finally {
-    requestInFlight = false;
   }
+}
+
+export function refreshFlowAccountStatus(event?: Event, forceRefresh = false) {
+  const force = forceRefresh || event?.type === "focus" || event?.type === "visibilitychange" || event?.type === "blue-viral:generation-completed";
+  if (requestInFlight && !force) return requestInFlight;
+
+  // Activating the Flow tab fires focus/visibility refreshes. A forced refresh requested by
+  // Connect must queue behind any poll already in flight instead of being silently discarded.
+  const previous = requestInFlight;
+  const task = previous
+    ? previous.catch(() => {}).then(() => performFlowAccountRefresh(true))
+    : performFlowAccountRefresh(force);
+  requestInFlight = task;
+  return task.finally(() => {
+    if (requestInFlight === task) requestInFlight = null;
+  });
 }
 
 export async function connectFlowProvider() {
@@ -50,14 +65,26 @@ export async function connectFlowProvider() {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ interactive: true }),
   });
-  const payload = await response.json().catch(() => null) as { ok?: boolean; error?: { code?: string } } | null;
+  const payload = await response.json().catch(() => null) as {
+    ok?: boolean;
+    accountStatus?: unknown;
+    error?: { code?: string };
+  } | null;
   if (!response.ok || payload?.ok !== true) {
     const code = typeof payload?.error?.code === "string" ? payload.error.code : "";
     if (code === "EXTENSION_NOT_CONNECTED") throw new Error("กรุณาเปิด Local Bridge และ Extension ก่อนเชื่อม Google Flow");
     if (code === "FLOW_LOGIN_REQUIRED") throw new Error("เปิด Google Flow แล้ว กรุณาเข้าสู่ระบบและกด Refresh");
     throw new Error("ไม่สามารถเปิด Google Flow ผ่าน Extension ได้ กรุณาตรวจสอบ Bridge แล้วลองใหม่");
   }
-  await refreshFlowAccountStatus(undefined, true);
+  // The connect response already contains a freshly invalidated account status. Publish it
+  // immediately so returning focus to the WebView updates the Sidebar without waiting for a
+  // second request (which may be queued behind the focus poll).
+  if (payload.accountStatus) {
+    publish(normalizeFlowAccountStatus(payload.accountStatus) as FlowAccountStatusSnapshot);
+  } else {
+    await refreshFlowAccountStatus(undefined, true);
+  }
+  return snapshot;
 }
 
 function refreshWhenVisible(event: Event) {

@@ -6,7 +6,7 @@ import { home } from "../device-gestures.mjs";
 import { sleep } from "../adb-exec.mjs";
 import { cleanupDevice } from "./cleanup.mjs";
 import { rotateVpn } from "./vpn.mjs";
-import { openTikTok } from "../tiktok-app.mjs";
+import { forceStopTikTok, openTikTok } from "../tiktok-app.mjs";
 import { postMediaFlow } from "./post-media.mjs";
 import { postCaptionFlow } from "./post-caption.mjs";
 import { postPublishFlow } from "./post-publish.mjs";
@@ -31,28 +31,43 @@ export async function postFlow(deviceId, media, cfg = {}, { log = () => {} } = {
   let remotePath;
   try {
     log(`Post: เริ่มโพสต์ "${media.title}"`);
-    await cleanupDevice(deviceId);
-    // Reference (postFlow.js) rotates VPN between cleanup and push-media for every post, not
-    // just F1/F2 rounds — rotateVpn() already skips gracefully if Windscribe isn't installed.
-    await rotateVpn(deviceId, { log }).catch(() => {});
-    log("Post: ผลัก (push) ไฟล์ไปที่เครื่อง");
-    remotePath = await pushMediaToDevice(deviceId, media.localFilePath, cfg.postRemoteDir);
-    log("Post: เปิด TikTok");
-    if (!(await openTikTok(deviceId))) throw new Error("post-flow: TikTok did not come to the foreground");
-    // Reference waits an extra settle delay (delayLong, ~1.3-1.5s) after TikTok comes to the
-    // foreground before tapping anything — the UI isn't fully laid out the instant the window
-    // reports foregrounded.
-    await sleep(Math.max(500, Number(cfg.delayLong) || 1_500));
-    await postMediaFlow(deviceId, { log });
-    const hashtags = pickLines(cfg.captionPool, 5);
-    if (hashtags.length) log(`Post: แฮชแท็ก (${hashtags.length}/5) = ${hashtags.join(" ")}`);
-    await postCaptionFlow(deviceId, hashtags.join(" "), { log });
-    await postPublishFlow(deviceId, { waitAfterTapMs: cfg.postPublishWaitAfterTapMs, log });
-    log(`Post: โพสต์ "${media.title}" สำเร็จ`);
-    // Records this file as "posted" for this device, so a later "กระจายงาน" run excludes it
-    // via the used-media history — the seam that mechanism was built for, now real.
-    if (media.id) appendPostHistory({ deviceId, fileName: media.id, status: "success" });
-    return { status: "success", title: media.title };
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await cleanupDevice(deviceId);
+      // Reference (postFlow.js) rotates VPN between cleanup and push-media for every post, not
+      // just F1/F2 rounds — rotateVpn() already skips gracefully if Windscribe isn't installed.
+      await rotateVpn(deviceId, { log }).catch(() => {});
+      if (!remotePath) {
+        log("Post: ผลัก (push) ไฟล์ไปที่เครื่อง");
+        remotePath = await pushMediaToDevice(deviceId, media.localFilePath, cfg.postRemoteDir);
+      }
+      log("Post: เปิด TikTok");
+      const opened = await openTikTok(deviceId, {
+        onRecovery: (message) => log(`Post: ${message}`),
+      });
+      if (!opened) {
+        await forceStopTikTok(deviceId);
+        if (attempt < 2) {
+          log("Post: เปิด TikTok ไม่สำเร็จ — force-stop แล้วเริ่ม Flow ใหม่ (2/2)");
+          continue;
+        }
+        throw new Error("post-flow: TikTok did not open after restarting the flow");
+      }
+      // Reference waits an extra settle delay (delayLong, ~1.3-1.5s) after TikTok comes to the
+      // foreground before tapping anything — the UI isn't fully laid out the instant the window
+      // reports foregrounded.
+      await sleep(Math.max(500, Number(cfg.delayLong) || 1_500));
+      await postMediaFlow(deviceId, { log });
+      const hashtags = pickLines(cfg.captionPool, 5);
+      if (hashtags.length) log(`Post: แฮชแท็ก (${hashtags.length}/5) = ${hashtags.join(" ")}`);
+      await postCaptionFlow(deviceId, hashtags.join(" "), { log });
+      await postPublishFlow(deviceId, { waitAfterTapMs: cfg.postPublishWaitAfterTapMs, log });
+      log(`Post: โพสต์ "${media.title}" สำเร็จ`);
+      // Records this file as "posted" for this device, so a later "กระจายงาน" run excludes it
+      // via the used-media history — the seam that mechanism was built for, now real.
+      if (media.id) appendPostHistory({ deviceId, fileName: media.id, status: "success" });
+      return { status: "success", title: media.title };
+    }
+    throw new Error("post-flow: TikTok flow restart exhausted");
   } catch (error) {
     log(`Post: ล้มเหลว — ${error instanceof Error ? error.message : String(error)}`);
     // appendPostHistory is synchronous (plain fs writes) — guard with try/catch, not .catch().

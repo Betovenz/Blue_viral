@@ -17,6 +17,24 @@ test("Flow presentation covers every provider-safe connection state", () => {
   assert.equal(connected.account, "selected-bound-account-with-a-very-long-address@example.test");
 });
 
+test("Flow client keeps tier-list metadata and zero credits", () => {
+  const status = normalizeFlowAccountStatus({
+    connected: true,
+    authenticated: true,
+    sessionState: "authenticated",
+    remainingCredits: 0,
+    subscriptionCredits: 50,
+    userPaygateTier: "PAYGATE_TIER_NOT_PAID",
+    sku: "G1_FREEMIUM",
+    serviceTier: "SERVICE_TIER_ENTRY",
+  });
+  assert.equal(status.remainingCredits, 0);
+  assert.equal(status.subscriptionCredits, 50);
+  assert.equal(status.userPaygateTier, "PAYGATE_TIER_NOT_PAID");
+  assert.equal(status.sku, "G1_FREEMIUM");
+  assert.equal(status.serviceTier, "SERVICE_TIER_ENTRY");
+});
+
 test("Grok presentation is truthful and exposes generation only for an authenticated session", () => {
   assert.equal(grokAccountPresentation(normalizeGrokAccountStatus(null, "checking")).connection, "Connecting");
   assert.equal(grokAccountPresentation(normalizeGrokAccountStatus({ connected: false, sessionState: "offline" })).connection, "Offline");
@@ -40,9 +58,9 @@ test("provider sidebar uses safe status/connect contracts, shared feedback and c
   assert.match(grokStore, /visibilitychange/);
   assert.match(grokStore, /30_000/);
   assert.match(component, /StatusToast/);
-  assert.match(component, /Connect \/ Open Flow/);
-  assert.match(component, /Connect \/ Open Grok/);
-  assert.match(component, /Image → Video 10s/);
+  assert.match(component, /connectFlowProvider/);
+  assert.match(component, /connectGrokProvider/);
+  assert.match(component, /Google Flow/);
   assert.doesNotMatch(component, /window\.open|provider-window/);
   assert.match(css, /text-overflow:ellipsis/);
   assert.doesNotMatch(`${component}\n${flowStore}\n${grokStore}`, /accessToken|bearer|cookie|captcha|apiKey|installId|rawProfile|rawMetadata/i);
@@ -50,7 +68,7 @@ test("provider sidebar uses safe status/connect contracts, shared feedback and c
 
 test("Pipeline connection contract exposes safe Grok endpoints and interactive capability", async () => {
   const [server, registry, protocol, client] = await Promise.all([
-    read("bridge/server.mjs"), read("bridge/extension-registry.mjs"), read("extension/src/lib/protocol.js"), read("lib/client/local-bridge.ts"),
+    read("bridge/server.mjs"), read("bridge/extension-registry.mjs"), read("Main Extension/src/lib/protocol.js"), read("lib/client/local-bridge.ts"),
   ]);
   assert.match(server, /\/api\/grok\/status/);
   assert.match(server, /\/api\/grok\/connect/);
