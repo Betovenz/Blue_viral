@@ -7,12 +7,18 @@
 
 export type DeviceRegistryEntry = {
   nickname: string;
+  // Free-typed occupation for this phone. Deliberately NOT tied to Auto Play's career catalog
+  // (lib/data/career-library.mjs): the operator types whatever they want, same as the nickname.
+  // Empty means "not set" and the card says so rather than inventing one.
+  career: string;
+  authorized: boolean;
   shownOnPost: boolean;
+  orderNumber: number | null;
 };
 
-// Default shownOnPost is true so a fresh install (nothing configured yet in Device Manager)
-// behaves exactly like before this page existed — every connected device still shows up.
-const DEFAULT_ENTRY: DeviceRegistryEntry = { nickname: "", shownOnPost: true };
+const DEFAULT_ENTRY: DeviceRegistryEntry = { nickname: "", career: "", authorized: false, shownOnPost: false, orderNumber: null };
+
+const MAX_CAREER_LENGTH = 60;
 
 function registryKey(serial: string) {
   return `adb-device:${serial}`;
@@ -24,7 +30,20 @@ export function readDeviceRegistry(serial: string | null): DeviceRegistryEntry {
     const raw = window.localStorage.getItem(registryKey(serial));
     if (!raw) return DEFAULT_ENTRY;
     const parsed = JSON.parse(raw);
-    return { ...DEFAULT_ENTRY, ...(parsed && typeof parsed === "object" ? parsed : {}) };
+    if (!parsed || typeof parsed !== "object") return DEFAULT_ENTRY;
+    // Before the authorization list existed, any stored device was already managed through
+    // Device Manager. Preserve that intent once, while fresh devices stay unapproved.
+    const authorized = typeof parsed.authorized === "boolean" ? parsed.authorized : true;
+    return {
+      ...DEFAULT_ENTRY,
+      ...parsed,
+      // Entries written before this field existed have no career at all, and a non-string
+      // would break the card's trim()/length checks - normalize both to "".
+      career: typeof parsed.career === "string" ? parsed.career.slice(0, MAX_CAREER_LENGTH) : "",
+      authorized,
+      shownOnPost: authorized && parsed.shownOnPost !== false,
+      orderNumber: Number.isInteger(parsed.orderNumber) && parsed.orderNumber > 0 ? parsed.orderNumber : null,
+    };
   } catch {
     return DEFAULT_ENTRY;
   }
@@ -32,6 +51,11 @@ export function readDeviceRegistry(serial: string | null): DeviceRegistryEntry {
 
 export function writeDeviceRegistry(serial: string | null, patch: Partial<DeviceRegistryEntry>): DeviceRegistryEntry {
   const next = { ...readDeviceRegistry(serial), ...patch };
+  next.career = String(next.career || "").trim().slice(0, MAX_CAREER_LENGTH);
+  if (!next.authorized) {
+    next.shownOnPost = false;
+    next.orderNumber = null;
+  }
   if (serial && typeof window !== "undefined") {
     try { window.localStorage.setItem(registryKey(serial), JSON.stringify(next)); } catch { /* storage unavailable */ }
   }

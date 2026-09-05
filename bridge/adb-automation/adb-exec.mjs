@@ -6,6 +6,7 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { isValidDeviceId, resolveAdbTarget } from "./adb-target.mjs";
 
 const execFileAsync = promisify(execFile);
 const ADB_EXEC_TIMEOUT_MS = 20_000;
@@ -65,16 +66,17 @@ export async function sleepWithStop(deviceId, ms) {
 }
 
 export function isValidSerial(serial) {
-  return typeof serial === "string" && serial.length > 0 && serial.length <= 128 && /^[\w.:-]+$/.test(serial);
+  return isValidDeviceId(serial);
 }
 
 // `adb -s <deviceId> <...args>`. Throws on non-zero exit or on a stop request.
 export async function adb(deviceId, args, options = {}) {
   if (!isValidSerial(deviceId)) throw new Error("invalid device id");
   if (isStopRequested(deviceId)) throw new Error("Queue runner stopped");
+  const target = resolveAdbTarget(deviceId);
   const { stdout, stderr } = await withAdbCommandSlot(() => {
     if (isStopRequested(deviceId)) throw new Error("Queue runner stopped");
-    return execFileAsync("adb", ["-s", deviceId, ...args], {
+    return execFileAsync("adb", ["-P", String(target.adbServerPort), "-s", target.serial, ...args], {
       timeout: options.timeoutMs || ADB_EXEC_TIMEOUT_MS,
       maxBuffer: options.maxBuffer || 10 * 1024 * 1024,
       encoding: options.encoding || "utf8",
@@ -86,7 +88,8 @@ export async function adb(deviceId, args, options = {}) {
 // Like adb() but returns a raw Buffer (for exec-out / screenshots / binary dumps).
 export async function adbBuffer(deviceId, args, options = {}) {
   if (!isValidSerial(deviceId)) throw new Error("invalid device id");
-  const { stdout } = await withAdbCommandSlot(() => execFileAsync("adb", ["-s", deviceId, ...args], {
+  const target = resolveAdbTarget(deviceId);
+  const { stdout } = await withAdbCommandSlot(() => execFileAsync("adb", ["-P", String(target.adbServerPort), "-s", target.serial, ...args], {
     timeout: options.timeoutMs || ADB_EXEC_TIMEOUT_MS,
     maxBuffer: options.maxBuffer || 20 * 1024 * 1024,
     encoding: "buffer",

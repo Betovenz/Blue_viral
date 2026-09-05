@@ -89,7 +89,9 @@ const DEFAULT_POST_COMMENT_LINES = [
 ];
 
 type BridgeDevice = { serial: string; state: "device" | "unauthorized" | "offline"; model: string | null };
-type DeviceRow = BridgeDevice & { selected: boolean };
+// career comes from the Device Manager registry and decides which clips this device is
+// given when work is distributed.
+type DeviceRow = BridgeDevice & { selected: boolean; career: string };
 // Port of BKode_tiktok_ADB's schedule row model: a schedule entry is only date+time. Which
 // video and which device post at that time are NOT per-row choices — they come from the
 // page's own device selection (currentDeviceSerial) and the Settings modal's media order
@@ -271,6 +273,9 @@ export default function TikTokAdbClient() {
   const [settingsDevicePickerOpen, setSettingsDevicePickerOpen] = useState(false);
 
   const [devices, setDevices] = useState<DeviceRow[]>([]);
+  // Serial of the device being configured. null until the user picks one, which falls back to
+  // the first device so the editors always have a concrete target.
+  const [activeSerial, setActiveSerial] = useState<string | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<"checking" | "connected" | "offline">("checking");
 
   // One selected device keeps its own settings. Selecting every device switches the page to
@@ -314,14 +319,21 @@ export default function TikTokAdbClient() {
   }
 
   const selectedDevices = devices.filter((d) => d.selected);
+  // Which device the F1/F2/Post editors and Settings are editing. Kept SEPARATE from the
+  // checkbox selection: ticking a box only adds a device to the set Start/Stop/กระจายงาน act
+  // on, while clicking a chip's body switches which device you are configuring. They used to
+  // be the same thing (currentDeviceSerial was selectedDevices[0]), so ticking a second box to
+  // start two devices also silently changed which device the editors were writing to.
+  const activeDeviceSerial = (activeSerial && devices.some((d) => d.serial === activeSerial))
+    ? activeSerial
+    : (devices[0]?.serial ?? null);
   const allDevicesSelected = devices.length > 0 && selectedDevices.length === devices.length;
   const hasSelectedDevice = selectedDevices.length > 0;
   const settingsDeviceLabel = hasSelectedDevice
     ? selectedDevices.map((d) => d.model || d.serial).join(", ")
     : "ยังไม่ได้เลือก Device";
-  // Mirrors the reference's currentDevice: the first selected device backs the F1/F2/Post
-  // fields and the Settings modal's Delay tab + media selection.
-  const currentDeviceSerial = selectedDevices[0]?.serial ?? null;
+  // Backs the F1/F2/Post fields and the Settings modal's Delay tab + media selection.
+  const currentDeviceSerial = activeDeviceSerial;
   const knownDeviceSerials = devices.map((d) => d.serial);
 
   /* eslint-disable react-hooks/set-state-in-effect -- switching devices hydrates React fields from the per-device localStorage record */
@@ -571,11 +583,19 @@ export default function TikTokAdbClient() {
     }
   }
   async function startAll() {
-    // "Start ทั้งหมด" targets every online device shown on this page. Checkbox selection
-    // only chooses which device(s) the editors/Settings apply to; tying Start All to that
-    // selection made the button silently start just the first/current device.
-    const onlineDevices = devices.filter((device) => device.state === "device");
-    if (!onlineDevices.length) { pushLog("Start ทั้งหมด: ไม่พบ Device ที่ออนไลน์"); return; }
+    // Honours the checkbox selection, matching Stop ทั้งหมด: tick some devices and Start acts
+    // on exactly those; tick none and it falls back to every online device, which is what the
+    // button says when nothing is chosen. This is safe now that ticking a box no longer also
+    // changes which device the editors are pointed at - the two were the same thing before,
+    // so scoping Start to the selection would have started only the current device.
+    const scope = selectedDevices.length ? selectedDevices : devices;
+    const onlineDevices = scope.filter((device) => device.state === "device");
+    if (!onlineDevices.length) {
+      pushLog(selectedDevices.length
+        ? "Start ทั้งหมด: เครื่องที่เลือกไม่มีเครื่องไหนออนไลน์"
+        : "Start ทั้งหมด: ไม่พบ Device ที่ออนไลน์");
+      return;
+    }
     const alreadyRunning = onlineDevices.filter((device) => runStates[device.serial]);
     const targets = onlineDevices.filter((device) => !runStates[device.serial]);
     if (!targets.length) {
@@ -613,7 +633,8 @@ export default function TikTokAdbClient() {
     const bridgeAlreadyRunning = results.filter((result) => result.status === "already-running").length;
     const failedCount = results.filter((result) => result.status === "failed").length;
     const totalAlreadyRunning = alreadyRunning.length + bridgeAlreadyRunning;
-    pushLog(`Start ทั้งหมด: เริ่ม ${startedCount}/${onlineDevices.length} เครื่อง${totalAlreadyRunning ? ` · Running อยู่แล้ว ${totalAlreadyRunning}` : ""}${failedCount ? ` · ล้มเหลว ${failedCount}` : ""}`);
+    const scopeText = selectedDevices.length ? " (เฉพาะที่เลือก)" : "";
+    pushLog(`Start ทั้งหมด${scopeText}: เริ่ม ${startedCount}/${onlineDevices.length} เครื่อง${totalAlreadyRunning ? ` · Running อยู่แล้ว ${totalAlreadyRunning}` : ""}${failedCount ? ` · ล้มเหลว ${failedCount}` : ""}`);
   }
   function stopAll() {
     if (!selectedDevices.length) { pushLog("Stop ทั้งหมด: ไม่มี Device ที่เลือก"); return; }
@@ -655,11 +676,21 @@ export default function TikTokAdbClient() {
       setBridgeStatus("connected");
       // Device Manager's shownOnPost flag decides which live-scanned devices actually appear
       // here at all; its nickname (if set) overrides the raw ADB model string for display.
-      const visible = data.devices.filter((d) => readDeviceRegistry(d.serial).shownOnPost);
+      const visible = data.devices
+        .filter((d) => readDeviceRegistry(d.serial).shownOnPost)
+        .sort((left, right) => (
+          (readDeviceRegistry(left.serial).orderNumber ?? Number.MAX_SAFE_INTEGER)
+          - (readDeviceRegistry(right.serial).orderNumber ?? Number.MAX_SAFE_INTEGER)
+        ));
       setDevices((prev) =>
         visible.map((d) => {
           const registry = readDeviceRegistry(d.serial);
-          return { ...d, model: registry.nickname || d.model, selected: prev.find((p) => p.serial === d.serial)?.selected ?? false };
+          return {
+            ...d,
+            model: registry.nickname || d.model,
+            career: registry.career,
+            selected: prev.find((p) => p.serial === d.serial)?.selected ?? false,
+          };
         })
       );
       pushLog(`สแกนอุปกรณ์ ADB สำเร็จ — พบ ${data.devices.length} เครื่อง (แสดง ${visible.length} เครื่อง)`);
@@ -795,13 +826,31 @@ export default function TikTokAdbClient() {
               </span>
             )}
             {devices.map((device) => (
-              <div key={device.serial} className={`${styles.chip} ${device.state === "device" ? styles.online : styles.offline}`}>
-                <label>
-                  <input type="checkbox" checked={device.selected} onChange={(e) => toggleDevice(device.serial, e.target.checked)} />
+              <div key={device.serial} className={`${styles.chip} ${device.state === "device" ? styles.online : styles.offline} ${device.serial === currentDeviceSerial ? styles.chipActive : ""}`}>
+                {/* Two separate controls on purpose. The checkbox is the ONLY thing that
+                    selects: Start/Stop ทั้งหมด and กระจายงาน act on ticked devices. Clicking
+                    the name switches which device the editors below are configuring and does
+                    not tick anything - previously the whole chip was one <label>, so aiming
+                    for the name toggled the selection instead. */}
+                <label className={styles.chipCheck} title="เลือกเครื่องนี้ (Start / Stop / กระจายงาน)">
+                  <input
+                    type="checkbox"
+                    checked={device.selected}
+                    aria-label={`เลือก ${device.model || device.serial}`}
+                    onChange={(e) => toggleDevice(device.serial, e.target.checked)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className={styles.chipBody}
+                  aria-pressed={device.serial === currentDeviceSerial}
+                  title="ตั้งค่าเครื่องนี้"
+                  onClick={() => { setActiveSerial(device.serial); pushLog(`ตั้งค่าเครื่อง: ${device.model || device.serial}`); }}
+                >
                   <span className={styles.chipDot} />
                   <span className={styles.chipName}>{device.model || device.serial}</span>
                   {runStates[device.serial] && <span className={styles.chipRunning}>Running</span>}
-                </label>
+                </button>
                 <button
                   type="button"
                   className={`${styles.chipMini} ${runStates[device.serial] ? styles.stop : styles.start}`}
@@ -970,7 +1019,7 @@ export default function TikTokAdbClient() {
       deviceLabel={settingsDeviceLabel}
       hasSelectedDevice={hasSelectedDevice}
       currentDeviceSerial={currentDeviceSerial}
-      selectedDevices={selectedDevices.map((device) => ({ serial: device.serial, label: device.model || device.serial }))}
+      selectedDevices={selectedDevices.map((device) => ({ serial: device.serial, label: device.model || device.serial, career: device.career }))}
       onLog={pushLog}
       onOpenDevicePicker={() => setSettingsDevicePickerOpen(true)}
     />

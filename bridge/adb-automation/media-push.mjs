@@ -33,7 +33,8 @@ async function scanMedia(deviceId, remotePath) {
 // remote path pushed, for later cleanup by cleanupPushedMedia().
 export async function pushMediaToDevice(deviceId, localFilePath, remoteDir = DEFAULT_REMOTE_MEDIA_DIR) {
   await ensureRemoteDir(deviceId, remoteDir);
-  const remoteName = `tt_${deviceId}_${Date.now()}${path.extname(localFilePath) || ".mp4"}`;
+  const safeDeviceId = String(deviceId).replace(/[^\w.-]+/g, "_");
+  const remoteName = `tt_${safeDeviceId}_${Date.now()}${path.extname(localFilePath) || ".mp4"}`;
   const remotePath = `${remoteDir.replace(/\/$/, "")}/${remoteName}`;
   await adb(deviceId, ["push", localFilePath, remotePath], { timeoutMs: 120_000 });
   await adb(deviceId, ["shell", "touch", remotePath]);

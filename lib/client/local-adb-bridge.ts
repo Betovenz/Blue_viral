@@ -1,23 +1,38 @@
-import { localBridgeFetch } from "./local-bridge";
+const ADB_BRIDGE_PORT_START = 23_480;
+const ADB_BRIDGE_PORT_END = 23_580;
 
 let adbBaseUrlPromise: Promise<string> | null = null;
 
 async function discoverAdbBridgeBaseUrl() {
-  const bridgeResponse = await localBridgeFetch("/api/health", { cache: "no-store" });
-  if (!bridgeResponse.ok) throw new Error("Local Bridge ไม่ทำงาน");
-  const bridgeHealth = await bridgeResponse.json() as { adbPort?: number; appPort?: number };
-  const port = Number(bridgeHealth.adbPort);
   const currentAppPort = Number(window.location.port || (window.location.protocol === "https:" ? 443 : 80));
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || bridgeHealth.appPort !== currentAppPort) {
-    throw new Error("ADB Bridge ไม่ตรงกับหน้าต่าง Blue Viral นี้");
-  }
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const response = await fetch(`${baseUrl}/health`, { cache: "no-store", signal: AbortSignal.timeout(2_000) });
-  if (!response.ok) throw new Error("ADB Bridge ไม่ทำงาน");
-  const health = await response.json() as { ok?: boolean; service?: string; appPort?: number };
-  if (health.ok !== true || health.service !== "blue-viral-adb" || health.appPort !== currentAppPort) {
-    throw new Error("ADB Bridge ไม่ตรงกับหน้าต่าง Blue Viral นี้");
-  }
+  const attempts = Array.from(
+    { length: ADB_BRIDGE_PORT_END - ADB_BRIDGE_PORT_START + 1 },
+    (_, index) => ADB_BRIDGE_PORT_START + index,
+  ).map(async (port) => {
+    try {
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const response = await fetch(`${baseUrl}/health`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(800),
+      });
+      if (!response.ok) return null;
+      const health = await response.json() as {
+        ok?: boolean;
+        service?: string;
+        appPort?: number;
+      };
+      return health.ok === true
+        && health.service === "blue-viral-adb"
+        && health.appPort === currentAppPort
+        ? baseUrl
+        : null;
+    } catch {
+      return null;
+    }
+  });
+  const matches = await Promise.all(attempts);
+  const baseUrl = matches.find((value): value is string => Boolean(value));
+  if (!baseUrl) throw new Error("ระบบ ADB ภายในยังไม่พร้อม กรุณาปิดโปรแกรมแล้วเปิดใหม่");
   return baseUrl;
 }
 

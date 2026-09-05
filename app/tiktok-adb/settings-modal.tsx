@@ -20,13 +20,47 @@ type LibraryItem = { id: string; title: string; meta: string; previewSource: str
 // Replaces window.confirm() — see ConfirmModal in ../shared-modals.
 type PendingConfirm = { title: string; message: string; confirmLabel?: string; tone?: "danger" | "primary"; onConfirm: () => void };
 
+// --- career <-> clip matching -------------------------------------------------------------
+// A device is tagged with a career in the Device Manager; distribution should hand it the clips
+// about that career. Plain substring matching is not enough: Thai runs words together with no
+// spaces, and the career is usually written short in a clip title - a device tagged
+// "นักวิทยาศาสตร์" needs to match "ฉันเป็นนักวิทย์ที่สดใส", where the word is cut down to
+// "นักวิทย์" and carries a thanthakhat the long spelling does not have.
+//
+// So: strip the marks that differ between the two spellings, then score by the longest LEADING
+// run of the career that appears in the title. "นักวิทยาศาสตร" vs "...นักวิทย..." scores 7 on
+// the prefix "นักวิทย".
+//
+// The floor applies only when the career is being SHORTENED, never to the whole word. Without
+// the floor, the 3-char prefix "นัก" would match "นักสื่อสาร", "นักบัญชี" and every other นัก-
+// career; with the floor applied to whole words too, the real 3-letter careers in the catalog
+// ("ครู", "เชฟ") could never match anything at all.
+const CAREER_MATCH_MIN_CHARS = 4;
+
+function normalizeThai(value: string) {
+  // U+0E47-U+0E4E is mai taikhu, the four tone marks and thanthakhat. Dropping them turns
+  // "นักวิทย์" into "นักวิทย", which IS a prefix of "นักวิทยาศาสตร".
+  return String(value || "").toLowerCase().replace(/[\s็-๎]/g, "");
+}
+
+function careerMatchScore(career: string, title: string) {
+  const wanted = normalizeThai(career);
+  const haystack = normalizeThai(title);
+  if (!wanted || !haystack) return 0;
+  for (let length = wanted.length; length >= 1; length -= 1) {
+    if (length < wanted.length && length < CAREER_MATCH_MIN_CHARS) break;
+    if (haystack.includes(wanted.slice(0, length))) return length;
+  }
+  return 0;
+}
+
 type SettingsModalProps = {
   open: boolean;
   onClose: () => void;
   deviceLabel: string;
   hasSelectedDevice: boolean;
   currentDeviceSerial: string | null;
-  selectedDevices: { serial: string; label: string }[];
+  selectedDevices: { serial: string; label: string; career: string }[];
   onLog: (message: string) => void;
   onOpenDevicePicker: () => void;
 };
@@ -235,19 +269,30 @@ export function SettingsModal({
     const perDevice = Math.max(1, Math.floor(distributeCount) || 1);
     setDistributing(true);
     const usedMediaMap = await fetchUsedMediaMap();
+    const titleById = new Map(library.map((item) => [item.id, item.title]));
     const assignedThisRun = new Set<string>();
     const assignments: { serial: string; mediaOrder: string[] }[] = [];
     let skippedDeviceCount = 0;
+    let careerMatchCount = 0;
     for (const device of selectedDevices) {
       const usedByDevice = new Set(usedMediaMap[device.serial]?.used || []);
-      const mediaOrder = sourceFiles
-        .filter((fileName) => !assignedThisRun.has(fileName) && !usedByDevice.has(fileName))
-        .slice(0, perDevice);
+      const available = sourceFiles.filter((fileName) => !assignedThisRun.has(fileName) && !usedByDevice.has(fileName));
+      // Clips whose title names this device's career go first. This RANKS rather than filters:
+      // a device still gets its full quota when nothing matches, instead of being skipped and
+      // left with no work at all. Ties keep library order, so the result stays predictable.
+      const ranked = device.career
+        ? available
+          .map((fileName, index) => ({ fileName, index, score: careerMatchScore(device.career, titleById.get(fileName) || "") }))
+          .sort((left, right) => right.score - left.score || left.index - right.index)
+          .map((entry) => entry.fileName)
+        : available;
+      const mediaOrder = ranked.slice(0, perDevice);
       if (mediaOrder.length < perDevice) {
         skippedDeviceCount += 1;
         continue;
       }
       for (const fileName of mediaOrder) assignedThisRun.add(fileName);
+      careerMatchCount += mediaOrder.filter((fileName) => careerMatchScore(device.career, titleById.get(fileName) || "") > 0).length;
       assignments.push({ serial: device.serial, mediaOrder });
     }
     const unusedFileCount = sourceFiles.length - assignedThisRun.size;
@@ -263,20 +308,21 @@ export function SettingsModal({
           + `กระจายได้ ${assignments.length}/${selectedDevices.length} เครื่อง · งานต่อเครื่อง ${perDevice} งาน\n`
           + `ข้าม ${skippedDeviceCount} เครื่อง · ไฟล์เหลือ ${unusedFileCount} ไฟล์`,
         confirmLabel: "กระจายงาน",
-        onConfirm: () => saveDistribution(assignments, skippedDeviceCount, unusedFileCount),
+        onConfirm: () => saveDistribution(assignments, skippedDeviceCount, unusedFileCount, careerMatchCount),
       });
       // distributing stays true until the modal resolves (confirm -> saveDistribution's
       // own finally, cancel -> handled where the modal is rendered) so the button stays
       // disabled instead of silently re-enabling under an open modal.
       return;
     }
-    await saveDistribution(assignments, skippedDeviceCount, unusedFileCount);
+    await saveDistribution(assignments, skippedDeviceCount, unusedFileCount, careerMatchCount);
   }
 
   async function saveDistribution(
     assignments: { serial: string; mediaOrder: string[] }[],
     skippedDeviceCount: number,
     unusedFileCount: number,
+    careerMatchCount: number,
   ) {
     try {
       let success = 0;
@@ -301,7 +347,11 @@ export function SettingsModal({
       const skippedText = skippedDeviceCount || unusedFileCount
         ? ` | ข้าม ${skippedDeviceCount} เครื่อง, ไฟล์เศษ ${unusedFileCount} ไฟล์`
         : "";
-      onLog(failed ? `Settings: กระจายงานสำเร็จ ${success} | พลาด ${failed}` : `Settings: แจกแล้ว ${success} ช่อง${skippedText}`);
+      const assignedTotal = assignments.reduce((sum, item) => sum + item.mediaOrder.length, 0);
+      // Says how much of the split actually honoured the device careers, so a device tagged
+      // with a career nothing matches is visible rather than silently filled with any clip.
+      const careerText = careerMatchCount ? ` | ตรงอาชีพ ${careerMatchCount}/${assignedTotal} คลิป` : "";
+      onLog(failed ? `Settings: กระจายงานสำเร็จ ${success} | พลาด ${failed}` : `Settings: แจกแล้ว ${success} ช่อง${careerText}${skippedText}`);
     } finally {
       setDistributing(false);
     }

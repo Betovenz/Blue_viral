@@ -15,6 +15,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
+import net from "node:net";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -29,6 +30,10 @@ import {
   appiumPortCapacity, prewarmAppiumForDevices, reserveAppiumPorts, stopAllAppiumServers,
 } from "./adb-automation/appium-manager.mjs";
 import { closeAllUi2Drivers } from "./adb-automation/ui2.mjs";
+import {
+  DEFAULT_ADB_SERVER_PORT, isValidDeviceId, makeAdbDeviceId, resolveAdbTarget,
+} from "./adb-automation/adb-target.mjs";
+import { adbBuffer } from "./adb-automation/adb-exec.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -38,7 +43,69 @@ const PORT = Number(process.env.BLUE_VIRAL_ADB_BRIDGE_PORT || DEFAULT_PORT);
 const INSTANCE_ID = String(process.env.BLUE_VIRAL_INSTANCE_ID || "development");
 const APP_PORT = Number(process.env.BLUE_VIRAL_APP_URL?.match(/:(\d+)$/)?.[1] || process.env.PORT || 3000) || 3000;
 const ADB_TIMEOUT_MS = 8000;
-const SCRCPY_COMMAND = process.env.BLUE_VIRAL_SCRCPY_PATH?.trim() || "scrcpy";
+const ADB_LIST_TIMEOUT_MS = 3500;
+const PROJECT_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+function resolveScrcpyCommand() {
+  const configured = process.env.BLUE_VIRAL_SCRCPY_PATH?.trim();
+  if (configured) return configured;
+
+  // Portable supplies BLUE_VIRAL_SCRCPY_PATH. Development/electron.bat does not, so reuse
+  // the locally staged runtime tool when it exists instead of assuming scrcpy is on PATH.
+  const localCandidates = [
+    path.join(PROJECT_ROOT, "scrcpy", "scrcpy.exe"),
+    path.join(PROJECT_ROOT, ".portable-build", "stage", "app", "scrcpy", "scrcpy.exe"),
+  ];
+  const localMatch = localCandidates.find((candidate) => fs.existsSync(candidate));
+  if (localMatch) return localMatch;
+
+  // A source checkout may have had its staging folder cleaned while retaining a previously
+  // built portable. Prefer the newest complete build as the final local fallback.
+  const buildsRoot = path.join(PROJECT_ROOT, "builds");
+  try {
+    const buildMatches = fs.readdirSync(buildsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(buildsRoot, entry.name, "app", "scrcpy", "scrcpy.exe"))
+      .filter((candidate) => fs.existsSync(candidate))
+      .sort((left, right) => fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs);
+    if (buildMatches[0]) return buildMatches[0];
+  } catch { }
+  return "scrcpy";
+}
+
+const SCRCPY_COMMAND = resolveScrcpyCommand();
+const SUPPORTED_ADB_SERVER_PORTS = [5_037, 5_038];
+
+function isAdbServerPort(port, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: HOST, port });
+    let settled = false;
+    let response = "";
+    const finish = (isAdb) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(isAdb);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => socket.write("000chost:version"));
+    socket.on("data", (chunk) => {
+      response += chunk.toString("ascii");
+      if (response.length >= 4) finish(response.slice(0, 4) === "OKAY");
+    });
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.once("close", () => finish(response.slice(0, 4) === "OKAY"));
+  });
+}
+
+async function discoverAdbServerPorts() {
+  const secondaryAvailable = await isAdbServerPort(5_038);
+  // Always query 5037 so the normal ADB daemon can start on first use. Query 5038 only when
+  // an actual ADB protocol server answers there; no other local port is ever touched.
+  return secondaryAvailable ? SUPPORTED_ADB_SERVER_PORTS : [DEFAULT_ADB_SERVER_PORT];
+}
 
 // The dev server's port isn't fixed (vinext picks the next free one when 3000
 // is taken — e.g. by the Electron desktop build already running), so this
@@ -118,18 +185,43 @@ async function checkAdbAvailable() {
   }
 }
 
+async function scanDevicesAcrossPorts() {
+  const candidatePorts = await discoverAdbServerPorts();
+  const results = await Promise.all(candidatePorts.map(async (adbServerPort) => {
+    try {
+      const { stdout } = await execFileAsync("adb", ["-P", String(adbServerPort), "devices", "-l"], { timeout: ADB_LIST_TIMEOUT_MS });
+      const devices = parseAdbDevicesOutput(stdout).map((device) => ({
+        ...device,
+        udid: device.serial,
+        serial: makeAdbDeviceId(adbServerPort, device.serial),
+        adbServerPort,
+      }));
+      return { adbServerPort, devices };
+    } catch {
+      return { adbServerPort, devices: [] };
+    }
+  }));
+  const devicesById = new Map();
+  for (const result of results) {
+    for (const device of result.devices) devicesById.set(device.serial, device);
+  }
+  return {
+    devices: [...devicesById.values()],
+    adbServerPorts: results.filter((result) => result.devices.length > 0 || result.adbServerPort === DEFAULT_ADB_SERVER_PORT).map((result) => result.adbServerPort),
+  };
+}
+
 async function listDevices() {
-  const { stdout } = await execFileAsync("adb", ["devices", "-l"], { timeout: ADB_TIMEOUT_MS });
-  return parseAdbDevicesOutput(stdout);
+  return (await scanDevicesAcrossPorts()).devices;
 }
 
 function isValidSerial(serial) {
-  // adb serials are alphanumeric plus . : - _  (covers USB serials, emulator-XXXX, ip:port)
-  return typeof serial === "string" && serial.length > 0 && serial.length <= 128 && /^[\w.:-]+$/.test(serial);
+  return isValidDeviceId(serial);
 }
 
 async function checkDevice(serial) {
-  const { stdout } = await execFileAsync("adb", ["-s", serial, "shell", "getprop", "ro.product.model"], { timeout: ADB_TIMEOUT_MS });
+  const target = resolveAdbTarget(serial);
+  const { stdout } = await execFileAsync("adb", ["-P", String(target.adbServerPort), "-s", target.serial, "shell", "getprop", "ro.product.model"], { timeout: ADB_TIMEOUT_MS });
   return { reachable: true, model: stdout.trim() || null };
 }
 
@@ -278,8 +370,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, { ok: false, error: adb.error, devices: [] });
         return;
       }
-      const devices = await listDevices();
-      sendJson(res, 200, { ok: true, devices });
+      const scan = await scanDevicesAcrossPorts();
+      sendJson(res, 200, { ok: true, ...scan });
       return;
     }
 
@@ -322,7 +414,8 @@ const server = http.createServer(async (req, res) => {
         // window). WScript.Shell's Run(...,0,...) inside the .vbs hides the whole process
         // tree's console allocation without affecting scrcpy's separate SDL mirror window.
         const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "launch-scrcpy.vbs");
-        const child = spawn("wscript.exe", [scriptPath, SCRCPY_COMMAND, serial], { detached: true, stdio: "ignore", windowsHide: true });
+        const target = resolveAdbTarget(serial);
+        const child = spawn("wscript.exe", [scriptPath, SCRCPY_COMMAND, target.serial, String(target.adbServerPort)], { detached: true, stdio: "ignore", windowsHide: true });
         // Never awaited/joined — a late spawn failure would otherwise emit an unhandled 'error'
         // and crash this bridge.
         child.on("error", () => {});
@@ -339,6 +432,39 @@ const server = http.createServer(async (req, res) => {
     // not a real Electron app with IPC/dialog access — this bridge is the only process on the
     // machine with a desktop session, so it's what shows the dialog, same as it shells out to
     // `adb`/lists folders for everything else here.
+    // Live screen thumbnail for the Device Manager cards. `exec-out screencap -p` writes the
+    // PNG straight to stdout, so nothing is left behind on the device (the older
+    // screencap-to-/sdcard-then-pull dance needs write permission and cleanup).
+    //
+    // Deliberately NOT cached: the point of the thumbnail is that it shows the phone as it is
+    // right now. The page decides how often to ask; this just answers.
+    const screenMatch = url.pathname.match(/^\/devices\/([^/]+)\/screen$/);
+    if (req.method === "GET" && screenMatch) {
+      const serial = decodeURIComponent(screenMatch[1]);
+      if (!isValidSerial(serial)) {
+        sendJson(res, 400, { ok: false, error: "invalid serial" });
+        return;
+      }
+      try {
+        const png = await adbBuffer(serial, ["exec-out", "screencap", "-p"], { timeoutMs: 8_000 });
+        // An offline/asleep device answers with an empty or non-PNG buffer rather than failing,
+        // so check the magic number instead of trusting the exit code.
+        if (!png?.length || png.readUInt32BE(0) !== 0x89504e47) {
+          sendJson(res, 200, { ok: false, error: "อ่านภาพหน้าจอไม่ได้ — เครื่องอาจดับหรือหลุดการเชื่อมต่อ" });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": png.length,
+          "Cache-Control": "no-store",
+        });
+        res.end(png);
+      } catch (error) {
+        sendJson(res, 200, { ok: false, error: String(error?.message || error) });
+      }
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/pick-folder") {
       try {
         // ShowDialog() with no owner never reliably comes to the foreground — this PowerShell

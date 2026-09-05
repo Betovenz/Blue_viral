@@ -6,6 +6,7 @@
 
 import { remote } from "webdriverio";
 import { adb } from "./adb-exec.mjs";
+import { resolveAdbTarget } from "./adb-target.mjs";
 import { ensureAppiumForDevice } from "./appium-manager.mjs";
 
 // First session against a device can take a while — the uiautomator2 driver has to install
@@ -82,6 +83,7 @@ async function clearStaleSession(deviceId, systemPort) {
 
 async function createSession(deviceId) {
   const appiumInfo = await ensureAppiumForDevice(deviceId);
+  const target = resolveAdbTarget(deviceId);
   await clearStaleSession(deviceId, appiumInfo.systemPort);
   const driver = await remote({
     hostname: appiumInfo.host,
@@ -93,8 +95,10 @@ async function createSession(deviceId) {
     capabilities: {
       platformName: "Android",
       "appium:automationName": "UiAutomator2",
-      "appium:udid": deviceId,
-      "appium:deviceName": deviceId,
+      "appium:udid": target.serial,
+      "appium:deviceName": target.serial,
+      "appium:remoteAdbHost": "127.0.0.1",
+      "appium:adbPort": target.adbServerPort,
       "appium:noReset": true,
       "appium:fullReset": false,
       "appium:dontStopAppOnReset": true,

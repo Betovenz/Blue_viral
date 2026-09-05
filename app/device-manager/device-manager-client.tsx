@@ -1,14 +1,19 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { PanelsTopLeft, Plug, RefreshCw, Smartphone } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight, Pencil, PanelsTopLeft, Plug, Plus, RefreshCw, Smartphone, Trash2, X } from "lucide-react";
+import { localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
 import { AppShell } from "../ui";
 import { readDeviceRegistry, writeDeviceRegistry, type DeviceRegistryEntry } from "./device-registry-store";
 import styles from "./device-manager.module.css";
 
-const ADB_BRIDGE_URL = "http://127.0.0.1:23480";
-
-type BridgeDevice = { serial: string; state: "device" | "unauthorized" | "offline"; model: string | null };
+type BridgeDevice = {
+  serial: string;
+  udid?: string;
+  adbServerPort?: number;
+  state: "device" | "unauthorized" | "offline";
+  model: string | null;
+};
 type ManagedDevice = BridgeDevice & DeviceRegistryEntry;
 
 const STATE_LABEL: Record<BridgeDevice["state"], string> = {
@@ -22,24 +27,53 @@ const STATE_CLASS: Record<BridgeDevice["state"], string> = {
   unauthorized: "unauthorized",
 };
 
+function displaySerial(device: BridgeDevice) {
+  return device.udid || device.serial;
+}
+
+function normalizeAuthorizedOrder(devices: ManagedDevice[]) {
+  const ordered = devices
+    .map((device, sourceIndex) => ({ device, sourceIndex }))
+    .filter(({ device }) => device.authorized)
+    .sort((left, right) => (
+      (left.device.orderNumber ?? Number.MAX_SAFE_INTEGER) - (right.device.orderNumber ?? Number.MAX_SAFE_INTEGER)
+      || left.sourceIndex - right.sourceIndex
+    ));
+  const orderBySerial = new Map<string, number>();
+  ordered.forEach(({ device }, index) => {
+    const orderNumber = index + 1;
+    orderBySerial.set(device.serial, orderNumber);
+    if (device.orderNumber !== orderNumber) writeDeviceRegistry(device.serial, { orderNumber });
+  });
+  return devices.map((device) => orderBySerial.has(device.serial)
+    ? { ...device, orderNumber: orderBySerial.get(device.serial) || null }
+    : device);
+}
+
 export default function DeviceManagerClient() {
   const [devices, setDevices] = useState<ManagedDevice[]>([]);
   const [bridgeStatus, setBridgeStatus] = useState<"checking" | "connected" | "offline">("checking");
   const [query, setQuery] = useState("");
+  // Whether the detected-ADB strip is expanded. Open by default; a collapse the user performs
+  // themselves is remembered. The collapsed bar still carries the pending count, so shutting it
+  // never hides the fact that something is waiting.
+  const [detectedOpen, setDetectedOpen] = useState(true);
+  const [scannedPorts, setScannedPorts] = useState<number[]>([]);
   const [scrcpyError, setScrcpyError] = useState("");
   const [scrcpySerial, setScrcpySerial] = useState("");
 
   async function refreshDevices() {
     setBridgeStatus("checking");
     try {
-      const res = await fetch(`${ADB_BRIDGE_URL}/devices`, { signal: AbortSignal.timeout(4000) });
-      const data: { ok: boolean; devices?: BridgeDevice[]; error?: string } = await res.json();
+      const res = await localAdbBridgeFetch("/devices", { signal: AbortSignal.timeout(5000) });
+      const data: { ok: boolean; devices?: BridgeDevice[]; adbServerPorts?: number[]; error?: string } = await res.json();
       if (!data.ok || !data.devices) {
         setBridgeStatus("offline");
         return;
       }
       setBridgeStatus("connected");
-      setDevices(data.devices.map((d) => ({ ...d, ...readDeviceRegistry(d.serial) })));
+      setScannedPorts(data.adbServerPorts || []);
+      setDevices(normalizeAuthorizedOrder(data.devices.map((device) => ({ ...device, ...readDeviceRegistry(device.serial) }))));
     } catch {
       setBridgeStatus("offline");
     }
@@ -49,6 +83,26 @@ export default function DeviceManagerClient() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     refreshDevices();
   }, []);
+
+  const DETECTED_OPEN_KEY = "blueviral.deviceManager.detectedOpen";
+  useEffect(() => {
+    // Read after mount, not in the initial state, so server and client render the same markup.
+    // Only an explicitly stored choice overrides the open-by-default: a missing key must stay
+    // open rather than being read as "collapsed".
+    try {
+      const stored = window.localStorage.getItem(DETECTED_OPEN_KEY);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      if (stored !== null) setDetectedOpen(stored === "1");
+    } catch { /* storage unavailable - keep the default */ }
+  }, []);
+
+  function toggleDetected() {
+    setDetectedOpen((current) => {
+      const next = !current;
+      try { window.localStorage.setItem(DETECTED_OPEN_KEY, next ? "1" : "0"); } catch { /* ignore */ }
+      return next;
+    });
+  }
 
   useEffect(() => {
     if (!scrcpyError) return;
@@ -60,7 +114,7 @@ export default function DeviceManagerClient() {
     setScrcpyError("");
     setScrcpySerial(serial);
     try {
-      const res = await fetch(`${ADB_BRIDGE_URL}/devices/${encodeURIComponent(serial)}/scrcpy`, {
+      const res = await localAdbBridgeFetch(`/devices/${encodeURIComponent(serial)}/scrcpy`, {
         method: "POST",
         signal: AbortSignal.timeout(6000),
       });
@@ -74,133 +128,403 @@ export default function DeviceManagerClient() {
   }
 
   function updateDevice(serial: string, patch: Partial<DeviceRegistryEntry>) {
-    writeDeviceRegistry(serial, patch);
-    setDevices((prev) => prev.map((d) => (d.serial === serial ? { ...d, ...patch } : d)));
+    const next = writeDeviceRegistry(serial, patch);
+    setDevices((current) => current.map((device) => (device.serial === serial ? { ...device, ...next } : device)));
   }
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return devices;
-    return devices.filter((d) => (
-      d.serial.toLowerCase().includes(q)
-      || (d.model || "").toLowerCase().includes(q)
-      || d.nickname.toLowerCase().includes(q)
+  // Shared by the bulk button and the per-row "เพิ่ม" button so both authorize identically.
+  function addAllPending() {
+    // Deliberately keyed off every unauthorized device, not the filtered view: the button is
+    // labelled with pendingCount, which is unfiltered, so adding only the search matches would
+    // authorize fewer devices than the number on the button.
+    addDevices(devices.filter((device) => !device.authorized).map((device) => device.serial));
+  }
+
+  function addDevices(serials: string[]) {
+    if (!serials.length) return;
+    setDevices((current) => {
+      let nextOrder = current.filter((device) => device.authorized).length + 1;
+      const wanted = new Set(serials);
+      return current.map((device) => {
+        if (!wanted.has(device.serial) || device.authorized) return device;
+        const next = writeDeviceRegistry(device.serial, { authorized: true, shownOnPost: true, orderNumber: nextOrder });
+        nextOrder += 1;
+        return { ...device, ...next };
+      });
+    });
+  }
+
+  function removeAuthorization(serial: string) {
+    updateDevice(serial, { authorized: false, shownOnPost: false });
+  }
+
+  function moveAuthorizedDevice(serial: string, requestedOrder: number) {
+    setDevices((current) => {
+      const ordered = current.filter((device) => device.authorized)
+        .sort((left, right) => (left.orderNumber || 0) - (right.orderNumber || 0));
+      const currentIndex = ordered.findIndex((device) => device.serial === serial);
+      if (currentIndex === -1) return current;
+      const [moving] = ordered.splice(currentIndex, 1);
+      const targetIndex = Math.max(0, Math.min(ordered.length, Math.trunc(requestedOrder) - 1));
+      ordered.splice(targetIndex, 0, moving);
+      const orderBySerial = new Map(ordered.map((device, index) => [device.serial, index + 1]));
+      for (const [deviceSerial, orderNumber] of orderBySerial) writeDeviceRegistry(deviceSerial, { orderNumber });
+      return current.map((device) => orderBySerial.has(device.serial)
+        ? { ...device, orderNumber: orderBySerial.get(device.serial) || null }
+        : device);
+    });
+  }
+
+  const authorizedDevices = devices.filter((device) => device.authorized)
+    .sort((left, right) => (left.orderNumber || 0) - (right.orderNumber || 0));
+  const shownCount = authorizedDevices.filter((device) => device.shownOnPost).length;
+  // A device leaves this list the moment it is authorized and only comes back if it is removed
+  // from the list above - the two sections never show the same phone at once. The header count
+  // still counts EVERY device found on every scanned port (authorized ones included), because
+  // that number answers "what did the scan see", not "what is left to add".
+  const detectedDevices = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    const pending = devices.filter((device) => !device.authorized);
+    if (!normalized) return pending;
+    return pending.filter((device) => (
+      displaySerial(device).toLowerCase().includes(normalized)
+      || String(device.adbServerPort || 5037).includes(normalized)
+      || STATE_LABEL[device.state].toLowerCase().includes(normalized)
+      // The model column is visible now, so it has to be searchable too.
+      || String(device.model || "").toLowerCase().includes(normalized)
     ));
   }, [devices, query]);
 
-  const shownCount = devices.filter((d) => d.shownOnPost).length;
-
+  const pendingCount = devices.filter((device) => !device.authorized).length;
   return (
     <AppShell active="devices">
       <div className={styles.page}>
         <header className={styles.header}>
           <div>
-            <h1><PanelsTopLeft />Device Manager</h1>
-            <p>จัดการอุปกรณ์ ADB ที่เชื่อมต่ออยู่ — ตั้งชื่อเล่น และเลือกว่าเครื่องไหนจะไปแสดงในหน้า &quot;โพสต์ TikTok ADB&quot;</p>
+            <h1><PanelsTopLeft />ADB Device Manager</h1>
+            <p>สแกน ADB Server ทุกพอร์ต แล้วเลือกเฉพาะอุปกรณ์ที่อนุญาตให้ Blue Viral ใช้งาน</p>
           </div>
           <div className={styles.actions}>
-            <button type="button" className={styles.btn} onClick={refreshDevices}>
-              <RefreshCw />สแกนใหม่
+            <button type="button" className={styles.btn} onClick={refreshDevices} disabled={bridgeStatus === "checking"}>
+              <RefreshCw className={bridgeStatus === "checking" ? styles.spin : ""} />สแกนทุกพอร์ต
             </button>
           </div>
         </header>
 
         {bridgeStatus === "offline" && (
           <div className={styles.bridgeWarning}>
-            <Plug />
-            ไม่ได้เชื่อมต่อ ADB Bridge — รัน <code>npm run dev:adb-bridge</code> แล้วกด สแกนใหม่
+            <Plug />ระบบ ADB ภายในยังไม่พร้อม กรุณาปิดโปรแกรมแล้วเปิดใหม่ จากนั้นกดสแกนอีกครั้ง
           </div>
         )}
+        {scrcpyError && <div className={styles.bridgeWarning}><Smartphone />{scrcpyError}</div>}
 
-        {scrcpyError && (
-          <div className={styles.bridgeWarning}>
-            <Smartphone />
-            {scrcpyError}
-          </div>
-        )}
-
-        <div className={styles.toolbar}>
-          <input
-            className={styles.search}
-            placeholder="ค้นหาชื่อเครื่อง, รุ่น หรือ UDID..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <span className={styles.summary}>
-            พบ {devices.length} เครื่อง — แสดงในหน้า Post อยู่ {shownCount} เครื่อง
-          </span>
-        </div>
-
-        <div className={styles.gridScroll}>
-          {filtered.length === 0 ? (
-            <div className={styles.empty}>
-              {devices.length === 0
-                ? (bridgeStatus === "checking" ? "กำลังสแกนอุปกรณ์..." : "ไม่พบอุปกรณ์ — เชื่อม USB แล้วเปิด USB debugging")
-                : "ไม่พบเครื่องที่ตรงกับคำค้นหา"}
+        <div className={styles.workspace}>
+          <section className={`${styles.deviceSection} ${styles.authorizedSection}`}>
+            <div className={styles.sectionHeader}>
+              <div>
+                <h2>อุปกรณ์ที่อนุญาตให้ใช้งาน <span>{authorizedDevices.length} เครื่อง</span></h2>
+                <p>เปิดสวิตช์เพื่อให้เครื่องแสดงในหน้า “โพสต์ TikTok ADB”</p>
+              </div>
+              <div className={styles.actions}>
+                <span className={styles.postSummary}>แสดงหน้าโพสต์ {shownCount} เครื่อง</span>
+              </div>
             </div>
-          ) : (
-            <div className={styles.grid}>
-              {filtered.map((device) => (
-                <DeviceCard
-                  key={device.serial}
-                  device={device}
-                  onChange={(patch) => updateDevice(device.serial, patch)}
-                  onOpenScrcpy={() => void openScrcpy(device.serial)}
-                  scrcpyPending={scrcpySerial === device.serial}
-                />
-              ))}
+
+            <div className={styles.authorizedScroll}>
+              {authorizedDevices.length === 0 ? (
+                <div className={styles.empty}>เลือกอุปกรณ์จากรายการด้านล่าง แล้วกด “เพิ่มอุปกรณ์ที่เลือก”</div>
+              ) : (
+                <div className={styles.grid}>
+                  {authorizedDevices.map((device) => (
+                    <AuthorizedDeviceCard
+                      key={device.serial}
+                      device={device}
+                      onChange={(patch) => updateDevice(device.serial, patch)}
+                      onMoveOrder={(orderNumber) => moveAuthorizedDevice(device.serial, orderNumber)}
+                      onRemove={() => removeAuthorization(device.serial)}
+                      onOpenScrcpy={() => void openScrcpy(device.serial)}
+                      scrcpyPending={scrcpySerial === device.serial}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
-          )}
+          </section>
+
+          <section className={`${styles.strip} ${detectedOpen ? styles.stripOpen : ""}`}>
+            <div className={styles.stripHead}>
+              <button
+                type="button"
+                className={styles.stripToggle}
+                aria-expanded={detectedOpen}
+                aria-controls="detected-body"
+                onClick={toggleDetected}
+              >
+                {detectedOpen ? <ChevronDown /> : <ChevronRight />}
+                <span className={styles.stripTitle}>ADB ที่ตรวจพบ</span>
+                {/* The count stays on the collapsed bar so shutting the strip never hides the
+                    fact that something is waiting to be added. Counts every device on every
+                    scanned port, authorized ones included. */}
+                <span className={styles.stripCount}>
+                  {devices.length} เครื่อง · {scannedPorts.length || 1} พอร์ต
+                  {pendingCount ? ` · รอเพิ่ม ${pendingCount}` : devices.length ? " · เพิ่มครบแล้ว" : ""}
+                </span>
+              </button>
+              <button type="button" className={styles.btn} onClick={refreshDevices} disabled={bridgeStatus === "checking"}>
+                <RefreshCw className={bridgeStatus === "checking" ? styles.spin : ""} />สแกนใหม่
+              </button>
+              {pendingCount > 0 && (
+                <button type="button" className={`${styles.btn} ${styles.primary}`} onClick={addAllPending}>
+                  <Plus />เพิ่มทั้งหมด ({pendingCount})
+                </button>
+              )}
+            </div>
+
+            {detectedOpen && (
+              <div className={styles.stripBody} id="detected-body">
+                {pendingCount > 2 && (
+                  <div className={styles.stripSearch}>
+                    <input className={styles.search} placeholder="ค้นหารุ่น, UDID, Serial หรือ Port..." value={query} onChange={(event) => setQuery(event.target.value)} />
+                  </div>
+                )}
+
+                <div className={styles.detectedRows}>
+                  {detectedDevices.map((device) => (
+                    <div key={device.serial} className={styles.detectedRow}>
+                      <div className={styles.detectedWho}>
+                        <span className={device.model ? styles.model : styles.modelUnknown}>{device.model || "ไม่ทราบรุ่น"}</span>
+                        <span className={styles.detectedMeta}>
+                          <code>{displaySerial(device)}</code>
+                          <span className={styles.port}>Port {device.adbServerPort || 5037}</span>
+                          <span className={`${styles.status} ${styles[STATE_CLASS[device.state]]}`}>
+                            <i />
+                            {/* Spelled out here rather than in a footnote: this is the one state
+                                the operator has to go and fix on the phone itself. */}
+                            {device.state === "unauthorized" ? "รอยืนยัน USB บนเครื่อง" : STATE_LABEL[device.state]}
+                          </span>
+                        </span>
+                      </div>
+                      <button type="button" className={styles.rowAdd} onClick={() => addDevices([device.serial])}>เพิ่ม</button>
+                    </div>
+                  ))}
+
+                  {!detectedDevices.length && (
+                    <div className={styles.stripEmpty}>
+                      {bridgeStatus === "checking"
+                        ? "กำลังสแกนทุก ADB Port..."
+                        : query.trim()
+                          ? "ไม่พบอุปกรณ์ที่ตรงกับคำค้นหา"
+                          : devices.length
+                            ? "ไม่มีเครื่องรอเพิ่ม — เสียบเครื่องใหม่แล้วกดสแกน"
+                            : "ไม่พบอุปกรณ์"}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
         </div>
       </div>
     </AppShell>
   );
 }
 
-function DeviceCard({ device, onChange, onOpenScrcpy, scrcpyPending }: {
+// Live screen thumbnail for a card.
+//
+// Polls rather than streams: one `adb exec-out screencap -p` per tick is cheap and needs no
+// extra tooling on the device, and the Bridge already serialises ADB commands so several cards
+// refreshing at once queue instead of thrashing.
+//
+// Three things keep it from becoming a battery/ADB hog, which was the known cost of this card
+// direction: it never polls an offline device, it stops entirely while the tab is hidden
+// (document.visibilitychange), and a tick is skipped whenever the previous request is still in
+// flight, so a slow device throttles itself instead of stacking requests.
+const SCREEN_POLL_MS = 6_000;
+
+function useDeviceScreen(serial: string, online: boolean) {
+  const [src, setSrc] = useState("");
+  const inFlight = useRef(false);
+  const currentUrl = useRef("");
+
+  const swap = useCallback((next: string) => {
+    // Object URLs are only released when told to; without this every tick leaks a full-size PNG.
+    if (currentUrl.current) URL.revokeObjectURL(currentUrl.current);
+    currentUrl.current = next;
+    setSrc(next);
+  }, []);
+
+  useEffect(() => {
+    // Offline devices are never polled. The last frame is not cleared here on purpose - doing
+    // that means a setState in the effect body; the return value below hides it instead, and
+    // the frame is released by the next successful swap or by the unmount cleanup.
+    if (!online) return;
+    let cancelled = false;
+
+    async function tick() {
+      if (cancelled || inFlight.current || document.hidden) return;
+      inFlight.current = true;
+      try {
+        const response = await localAdbBridgeFetch(`/devices/${encodeURIComponent(serial)}/screen`, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(9_000),
+        });
+        // The Bridge answers JSON (not a PNG) when the device can't be captured — asleep,
+        // unplugged mid-poll. Leave the last good frame up rather than blanking the card.
+        if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) return;
+        const blob = await response.blob();
+        if (cancelled || !blob.size) return;
+        swap(URL.createObjectURL(blob));
+      } catch {
+        // Bridge down or timed out - keep whatever frame is showing and try again next tick.
+      } finally {
+        inFlight.current = false;
+      }
+    }
+
+    void tick();
+    const timer = window.setInterval(() => void tick(), SCREEN_POLL_MS);
+    // Fetch immediately on return instead of waiting out the interval the hidden tab skipped.
+    const onVisible = () => { if (!document.hidden) void tick(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [serial, online, swap]);
+
+  // Release the last frame when the card unmounts.
+  useEffect(() => () => { if (currentUrl.current) URL.revokeObjectURL(currentUrl.current); }, []);
+
+  return online ? src : "";
+}
+
+function AuthorizedDeviceCard({ device, onChange, onMoveOrder, onRemove, onOpenScrcpy, scrcpyPending }: {
   device: ManagedDevice;
   onChange: (patch: Partial<DeviceRegistryEntry>) => void;
+  onMoveOrder: (orderNumber: number) => void;
+  onRemove: () => void;
   onOpenScrcpy: () => void;
   scrcpyPending: boolean;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState(device.nickname);
+  const [editingOrder, setEditingOrder] = useState(false);
+  const [draftOrder, setDraftOrder] = useState(String(device.orderNumber || 1));
+  const [editingCareer, setEditingCareer] = useState(false);
+  const [draftCareer, setDraftCareer] = useState(device.career);
   const stateClass = STATE_CLASS[device.state];
+  const visibleName = device.nickname || device.model || displaySerial(device);
+  const online = device.state === "device";
+  const screen = useDeviceScreen(device.serial, online);
+
+  function saveName() {
+    onChange({ nickname: draftName.trim() });
+    setEditing(false);
+  }
+
+  function saveOrder() {
+    const requested = Number(draftOrder);
+    if (Number.isInteger(requested) && requested > 0) onMoveOrder(requested);
+    setEditingOrder(false);
+  }
+
+  function saveCareer() {
+    onChange({ career: draftCareer.trim() });
+    setEditingCareer(false);
+  }
+
   return (
-    <div className={`${styles.card} ${device.shownOnPost ? styles.shown : ""}`}>
-      <div className={styles.cardTop}>
+    <article className={`${styles.card} ${device.shownOnPost ? styles.shown : ""}`}>
+      <div className={styles.cardBody}>
         <button
           type="button"
-          className={styles.cardIcon}
-          title="เปิด scrcpy — ควบคุมหน้าจอเครื่องนี้แบบสด"
-          disabled={device.state !== "device" || scrcpyPending}
+          className={styles.screen}
+          aria-label={`เปิด scrcpy ของ ${visibleName}`}
+          title={online ? `เปิด scrcpy ของ ${visibleName}` : "เครื่องออฟไลน์"}
+          disabled={!online || scrcpyPending}
           onClick={onOpenScrcpy}
         >
-          <Smartphone />
+          {screen
+            // A blob: object URL from screencap can't go through the image optimizer, and the
+            // frame is replaced every few seconds - next/image would add work for no benefit.
+            // eslint-disable-next-line @next/next/no-img-element
+            ? <img src={screen} alt={`หน้าจอของ ${visibleName}`} />
+            : <span className={styles.screenIdle}><Smartphone /></span>}
+          {screen && <span className={styles.screenLive}>LIVE</span>}
         </button>
+
+        <div className={styles.cardInfo}>
+          <div className={styles.nameRow}>
+            {editingOrder ? (
+              <span className={styles.orderEditor}>
+                <span>#</span>
+                <input autoFocus type="number" min="1" step="1" value={draftOrder} onChange={(event) => setDraftOrder(event.target.value)} onBlur={saveOrder} onKeyDown={(event) => { if (event.key === "Enter") saveOrder(); if (event.key === "Escape") setEditingOrder(false); }} />
+              </span>
+            ) : (
+              <button type="button" className={styles.orderButton} aria-label={`เปลี่ยนลำดับ ${visibleName}`} onClick={() => { setDraftOrder(String(device.orderNumber || 1)); setEditingOrder(true); }}>
+                #{String(device.orderNumber || 1).padStart(2, "0")}
+              </button>
+            )}
+            {editing ? (
+              <>
+                <input className={styles.nameInput} autoFocus value={draftName} placeholder={visibleName} onChange={(event) => setDraftName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") saveName(); if (event.key === "Escape") setEditing(false); }} />
+                <button type="button" className={styles.iconButton} aria-label="บันทึกชื่อ" onClick={saveName}><Check /></button>
+                <button type="button" className={styles.iconButton} aria-label="ยกเลิก" onClick={() => { setDraftName(device.nickname); setEditing(false); }}><X /></button>
+              </>
+            ) : (
+              <>
+                <strong>{visibleName}</strong>
+                <button type="button" className={styles.editButton} aria-label={`แก้ชื่อ ${visibleName}`} onClick={() => { setDraftName(device.nickname); setEditing(true); }}><Pencil /></button>
+              </>
+            )}
+          </div>
+
+          <code className={styles.cardUdid}>{displaySerial(device)}</code>
+
+          <div className={styles.careerRow}>
+            {editingCareer ? (
+              <>
+                <input
+                  className={styles.careerInput}
+                  autoFocus
+                  maxLength={60}
+                  value={draftCareer}
+                  placeholder="พิมพ์อาชีพ เช่น พยาบาล"
+                  aria-label={`อาชีพของ ${visibleName}`}
+                  onChange={(event) => setDraftCareer(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === "Enter") saveCareer(); if (event.key === "Escape") setEditingCareer(false); }}
+                />
+                <button type="button" className={styles.iconButton} aria-label="บันทึกอาชีพ" onClick={saveCareer}><Check /></button>
+                <button type="button" className={styles.iconButton} aria-label="ยกเลิก" onClick={() => { setDraftCareer(device.career); setEditingCareer(false); }}><X /></button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className={`${styles.careerChip} ${device.career ? "" : styles.unset}`}
+                aria-label={`แก้อาชีพของ ${visibleName}`}
+                onClick={() => { setDraftCareer(device.career); setEditingCareer(true); }}
+              >
+                <em>อาชีพ</em><b>{device.career || "ยังไม่ตั้ง"}</b>
+              </button>
+            )}
+          </div>
+
+          <div className={styles.cardMeta}>
+            <span className={`${styles.status} ${styles[stateClass]}`}><i />{STATE_LABEL[device.state]}</span>
+            <span className={styles.port}>Port {device.adbServerPort || 5037}</span>
+          </div>
+        </div>
+      </div>
+
+      <div className={styles.cardFoot}>
         <label className={styles.toggle} title="แสดงในหน้าโพสต์ TikTok ADB">
-          <input
-            type="checkbox"
-            checked={device.shownOnPost}
-            onChange={(e) => onChange({ shownOnPost: e.target.checked })}
-          />
+          <input type="checkbox" checked={device.shownOnPost} onChange={(event) => onChange({ shownOnPost: event.target.checked })} />
           <span className={styles.toggleTrack}><span className={styles.toggleThumb} /></span>
         </label>
+        <span>{device.model || "ไม่ทราบรุ่น"}</span>
+        <button type="button" className={styles.removeButton} aria-label={`ยกเลิกอนุญาต ${visibleName}`} onClick={onRemove}><Trash2 />นำออก</button>
       </div>
-      <div>
-        <input
-          className={styles.cardTitle}
-          value={device.nickname}
-          placeholder={device.model || device.serial}
-          onChange={(e) => onChange({ nickname: e.target.value })}
-        />
-        <div className={styles.cardUdid}>{device.serial}</div>
-      </div>
-      <div className={`${styles.cardState} ${styles[stateClass]}`}>
-        <span className={`${styles.statusDot} ${styles[stateClass]}`} />
-        {STATE_LABEL[device.state]}
-      </div>
-      <div className={styles.cardFoot}>
-        <span className={styles.cardFootLabel}>{device.model || "—"}</span>
-      </div>
-    </div>
+    </article>
   );
 }

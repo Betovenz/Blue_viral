@@ -129,7 +129,16 @@
   font-weight: 600;
   flex: 0 0 auto;
 }
-.chip label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.chipCheck { display: inline-flex; align-items: center; cursor: pointer; }
+/* The name is a button, not part of the checkbox's label: pressing it switches which device
+   the editors configure, it does not select. .chipActive marks that device so it is obvious
+   which one the F1/F2/Post fields below belong to. */
+.chipBody {
+  display: inline-flex; align-items: center; gap: 7px; padding: 0; border: 0;
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+.chipActive { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 16%, var(--panel2)); }
+.chipActive .chipName { color: var(--text); }
 .chip input[type="checkbox"] { width: 14px; height: 14px; accent-color: var(--blue); margin: 0; cursor: pointer; }
 .chipDot { width: 7px; height: 7px; border-radius: 50%; background: var(--line-strong); flex: 0 0 auto; }
 .chip.online .chipDot { background: var(--green); box-shadow: 0 0 6px rgba(66, 217, 133, .6); }

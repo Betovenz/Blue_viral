@@ -1,103 +1,201 @@
 .page {
-  height: 100%;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 16px 30px 14px 20px;
-  color: var(--text);
-  background: var(--bg);
+  height: 100%; min-height: 0; display: flex; flex-direction: column;
+  padding: 16px 24px 14px 20px; color: var(--text); background: var(--bg);
 }
-
-.header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 12px;
-  padding-left: 5px;
-  flex: 0 0 auto;
-}
+.header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 11px; padding-left: 4px; flex: 0 0 auto; }
 .header h1 { display: flex; align-items: center; gap: 10px; margin: 0 0 3px; font-size: 25px; letter-spacing: -.4px; font-weight: 600; }
-.header h1 svg { color: var(--cyan); width: 24px; height: 24px; }
-.header p { margin: 0; color: var(--muted); font-size: 13px; }
-
-.actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.header h1 svg { width: 24px; height: 24px; color: var(--cyan); }
+.header p { margin: 0; color: var(--muted); font-size: 12.5px; }
+.actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .btn {
-  height: 33px; padding: 0 13px; border-radius: 7px; border: 1px solid var(--line-strong);
-  background: var(--panel2); color: var(--text); display: inline-flex; align-items: center;
-  gap: 7px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+  min-height: 34px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 7px;
+  background: var(--panel2); color: var(--text); display: inline-flex; align-items: center; justify-content: center;
+  gap: 7px; font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer;
 }
 .btn svg { width: 15px; height: 15px; }
-.btn:hover { border-color: var(--cyan); color: var(--cyan); }
+.btn:hover:not(:disabled) { border-color: var(--cyan); color: var(--cyan); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.primary { border-color: var(--blue); background: var(--blue); color: #fff; }
+.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.07); }
+.spin { animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 
 .bridgeWarning {
-  display: flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 14px;
+  display: flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 13px;
   border: 1px solid var(--amber); border-radius: 8px; background: var(--panel2); color: var(--amber);
   font-size: 12px; flex: 0 0 auto;
 }
-.bridgeWarning svg { width: 15px; height: 15px; flex: 0 0 auto; }
-.bridgeWarning code { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; background: var(--panel); padding: 1px 6px; border-radius: 4px; }
+.bridgeWarning svg { width: 16px; height: 16px; flex: 0 0 auto; }
 
-.toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex: 0 0 auto; flex-wrap: wrap; }
-.search {
-  flex: 1; min-width: 180px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
-  padding: 8px 12px; color: var(--text); font: inherit; font-size: 12.5px;
-}
-.search::placeholder { color: var(--muted); }
-.summary { font-size: 11.5px; color: var(--muted); flex: 0 0 auto; }
+/* The detected strip sizes to its own content (one bar when collapsed), so the second row is
+   `auto` - it used to be a fixed minmax(185px, .75fr), which reserved a fifth of the page for a
+   section that is empty most of the time and left a large blank gap under the device cards. */
+.workspace { flex: 1; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 11px; }
+.deviceSection { min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
+.authorizedSection { border-color: color-mix(in srgb, var(--blue) 42%, var(--line)); }
+.sectionHeader { min-height: 64px; padding: 11px 13px; display: flex; align-items: center; justify-content: space-between; gap: 14px; border-bottom: 1px solid var(--line); flex: 0 0 auto; }
+.sectionHeader h2 { margin: 0 0 2px; font-size: 15px; font-weight: 650; }
+.sectionHeader h2 span { margin-left: 6px; padding: 3px 7px; border-radius: 99px; background: var(--panel2); color: var(--cyan); font-size: 10px; font-weight: 600; white-space: nowrap; }
+.sectionHeader p { margin: 0; color: var(--muted); font-size: 10.5px; }
+.postSummary { padding: 5px 8px; border-radius: 6px; background: color-mix(in srgb, var(--blue) 13%, var(--panel2)); color: var(--cyan); font-size: 10.5px; white-space: nowrap; }
 
-/* Scrolls vertically instead of pushing the page taller once there are many devices —
-   min-height: 0 on a flex child is required for its own overflow-y to actually kick in. */
-.gridScroll { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; margin-right: -4px; }
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 14px;
-  padding-bottom: 4px;
-}
-
-.empty { font-size: 12.5px; color: var(--muted); padding: 40px 0; text-align: center; }
-
+.authorizedScroll { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; scrollbar-width: thin; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(292px, 1fr)); gap: 10px; }
+.empty { min-height: 120px; display: grid; place-items: center; color: var(--muted); font-size: 12px; text-align: center; }
 .card {
-  background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px;
-  display: flex; flex-direction: column; gap: 12px; transition: border-color .15s;
+  min-width: 0; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--panel2);
+  transition: border-color .15s ease, background .15s ease;
 }
 .card:hover { border-color: var(--line-strong); }
-.card.shown { border-color: rgba(8, 103, 247, .35); background: linear-gradient(180deg, rgba(8, 103, 247, .06), transparent 60%), var(--panel); }
+.card.shown { border-color: color-mix(in srgb, var(--blue) 52%, var(--line)); background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 8%, transparent), transparent 62%), var(--panel2); }
+/* Horizontal card body: live screen thumb left, everything else stacked right. */
+.cardBody { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.cardInfo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 
-.cardTop { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.cardIcon {
-  width: 40px; height: 40px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line-strong);
-  display: flex; align-items: center; justify-content: center; color: var(--cyan); flex: 0 0 auto;
-  padding: 0; cursor: pointer; transition: border-color .15s ease, color .15s ease;
+/* 9:19.5 keeps a modern phone's proportions, so the thumb reads as a phone even at 46px. */
+.screen {
+  position: relative; flex: 0 0 auto; width: 46px; aspect-ratio: 9 / 19.5; overflow: hidden;
+  padding: 0; border: 1px solid var(--line-strong); border-radius: 6px;
+  background: var(--bg); cursor: pointer; display: block;
 }
-.cardIcon svg { width: 20px; height: 20px; }
-.cardIcon:hover:not(:disabled) { border-color: var(--cyan); color: var(--text); }
-.cardIcon:disabled { cursor: wait; opacity: .6; }
-
-.cardTitle {
-  background: transparent; border: none; color: var(--text); font: inherit; font-weight: 700;
-  font-size: 14px; padding: 0; width: 100%;
+.screen:hover:not(:disabled) { border-color: var(--cyan); }
+.screen:disabled { cursor: default; }
+.screen img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.screenIdle { width: 100%; height: 100%; display: grid; place-items: center; color: var(--line-strong); }
+.screenIdle svg { width: 15px; height: 15px; }
+.screenLive {
+  position: absolute; left: 3px; bottom: 3px; padding: 0 4px; border-radius: 99px;
+  border: 1px solid color-mix(in srgb, var(--green) 55%, transparent);
+  background: color-mix(in srgb, var(--bg) 80%, transparent); color: var(--green);
+  font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 7.5px; letter-spacing: .04em;
 }
-.cardTitle:hover, .cardTitle:focus { outline: none; text-decoration: underline dashed var(--line-strong); text-underline-offset: 3px; }
-.cardTitle::placeholder { color: var(--muted); font-weight: 600; }
-.cardUdid { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px; color: var(--muted); word-break: break-all; }
 
-.cardState { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; }
-.cardState.online { color: var(--green); }
-.cardState.offline { color: var(--muted); }
-.cardState.unauthorized { color: var(--amber); }
-.statusDot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
-.statusDot.online { background: var(--green); box-shadow: 0 0 6px rgba(156, 221, 61, .6); }
-.statusDot.offline { background: var(--line-strong); }
-.statusDot.unauthorized { background: var(--amber); box-shadow: 0 0 6px rgba(243, 173, 0, .5); }
+/* Career: a chip that turns into a text field on click. Purple separates it from the blue
+   order pill and the cyan status, so the three never read as the same control. */
+.careerRow { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; }
+.careerChip {
+  min-width: 0; max-width: 100%; display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 8px; border-radius: 99px; cursor: pointer; font: inherit; font-size: 10.5px;
+  border: 1px solid color-mix(in srgb, var(--purple) 45%, var(--line));
+  background: color-mix(in srgb, var(--purple) 13%, transparent); color: var(--purple);
+}
+.careerChip:hover { border-color: var(--purple); color: var(--text); }
+.careerChip b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.careerChip em {
+  flex: 0 0 auto; font-style: normal; letter-spacing: .06em; color: var(--muted);
+  font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 8px;
+}
+.careerChip.unset { border-style: dashed; border-color: var(--line-strong); background: transparent; color: var(--muted); }
+.careerInput {
+  flex: 1; min-width: 0; height: 24px; padding: 0 8px; border-radius: 6px; outline: 0;
+  border: 1px solid var(--purple); background: var(--panel); color: var(--text);
+  font: inherit; font-size: 11.5px;
+}
+.nameRow { min-width: 0; min-height: 29px; display: flex; align-items: center; gap: 5px; }
+.nameRow strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
+.orderButton { flex: 0 0 auto; min-width: 35px; height: 25px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--blue) 52%, var(--line)); border-radius: 6px; background: color-mix(in srgb, var(--blue) 12%, var(--panel)); color: var(--cyan); font: inherit; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px; font-weight: 700; cursor: pointer; }
+.orderButton:hover { border-color: var(--cyan); color: var(--text); }
+.orderEditor { width: 72px; height: 27px; flex: 0 0 auto; display: flex; align-items: center; overflow: hidden; border: 1px solid var(--blue); border-radius: 6px; background: var(--panel); color: var(--cyan); font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px; }
+.orderEditor span { padding-left: 6px; }
+.orderEditor input { width: 100%; min-width: 0; height: 100%; padding: 0 3px; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
+.editButton, .iconButton { width: 27px; height: 27px; flex: 0 0 auto; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.editButton:hover, .iconButton:hover { background: var(--panel); color: var(--cyan); }
+.editButton svg, .iconButton svg { width: 14px; height: 14px; }
+.nameInput { flex: 1; min-width: 0; height: 29px; padding: 0 8px; border: 1px solid var(--blue); border-radius: 6px; outline: 0; background: var(--panel); color: var(--text); font: inherit; font-size: 12px; }
+.cardUdid { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10px; }
+.cardMeta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.port { color: var(--amber); font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px; white-space: nowrap; }
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 10.5px; white-space: nowrap; }
+.status i { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: currentColor; box-shadow: 0 0 6px currentColor; }
+.status.online { color: var(--green); }
+.status.offline { color: var(--muted); }
+.status.unauthorized { color: var(--amber); }
+.cardFoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; }
+.removeButton { padding: 2px 0; display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--red); font: inherit; font-size: 10px; cursor: pointer; }
+.removeButton svg { width: 12px; height: 12px; }
 
-.cardFoot { display: flex; align-items: center; justify-content: space-between; padding-top: 10px; border-top: 1px solid var(--line); }
-.cardFootLabel { font-size: 11.5px; color: var(--muted); }
-
-.toggle { position: relative; width: 34px; height: 19px; flex: 0 0 auto; }
-.toggle input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
-.toggleTrack { position: absolute; inset: 0; background: var(--line-strong); border-radius: 20px; transition: background .15s; }
-.toggleThumb { position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.toggle { position: relative; width: 36px; height: 20px; flex: 0 0 auto; }
+.toggle input { position: absolute; inset: 0; z-index: 1; margin: 0; opacity: 0; cursor: pointer; }
+.toggleTrack { position: absolute; inset: 0; border-radius: 20px; background: var(--line-strong); transition: background .15s ease; }
+.toggleThumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .15s ease; }
 .toggle input:checked ~ .toggleTrack { background: var(--blue); }
-.toggle input:checked ~ .toggleTrack .toggleThumb { transform: translateX(15px); }
+.toggle input:checked ~ .toggleTrack .toggleThumb { transform: translateX(16px); }
+
+.search { width: min(255px, 34vw); height: 34px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; }
+.search::placeholder { color: var(--muted); }
+/* ---- Detected-ADB strip ----------------------------------------------------------------
+   This section is empty most of the time (devices are added once and then stay authorized),
+   so it collapses to a single bar and only takes real space while something is waiting. The
+   count lives on the bar itself, which is what makes collapsing safe. */
+.strip { flex: 0 0 auto; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel2); }
+.stripHead { display: flex; align-items: center; gap: 8px; padding: 8px 11px; }
+.stripOpen .stripHead { border-bottom: 1px solid var(--line); }
+
+.stripToggle {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 2px 0;
+  border: 0; background: transparent; color: var(--text); font: inherit; cursor: pointer; text-align: left;
+}
+.stripToggle svg { width: 15px; height: 15px; flex: 0 0 auto; color: var(--muted); }
+.stripToggle:hover svg { color: var(--cyan); }
+.stripTitle { font-size: 13.5px; font-weight: 650; flex: 0 0 auto; }
+.stripCount {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px;
+}
+
+.stripBody { display: flex; flex-direction: column; min-height: 0; }
+.stripSearch { padding: 9px 11px 0; flex: 0 0 auto; }
+.stripSearch .search { width: 100%; }
+
+/* Show at most five rows, then scroll. The cap is expressed as five row-heights rather than a
+   round pixel value so it stays exactly five if the row padding is ever adjusted, and it sits
+   on the row list rather than on .stripBody so the search field above it never eats into the
+   five-row budget. */
+.detectedRows { --detected-row-h: 56px; flex: 1; min-height: 0; max-height: calc(var(--detected-row-h) * 5); overflow-y: auto; scrollbar-width: thin; }
+
+/* A fixed height is what makes "exactly five" true - with auto heights a row whose metadata
+   wrapped would push the fifth row out of view. The metadata line is nowrap for the same
+   reason, and the serial truncates instead of wrapping. */
+.detectedRow {
+  height: var(--detected-row-h, 56px); display: flex; align-items: center; gap: 12px;
+  padding: 0 11px; border-bottom: 1px solid var(--line);
+}
+.detectedRow:last-child { border-bottom: none; }
+.detectedWho { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.detectedMeta { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; min-width: 0; }
+.detectedMeta code {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px;
+}
+.detectedMeta .port, .detectedMeta .status { flex: 0 0 auto; }
+.stripEmpty { padding: 14px 11px; text-align: center; color: var(--muted); font-size: 11.5px; }
+
+.model { color: var(--text); font-size: 11.5px; }
+.modelUnknown { color: var(--muted); font-size: 11.5px; }
+
+/* Per-row authorize, next to the bulk button in the header. */
+.rowAdd {
+  padding: 3px 10px; border: 1px solid var(--line-strong); border-radius: 6px;
+  background: transparent; color: var(--cyan); font: inherit; font-size: 10.5px; cursor: pointer;
+}
+.rowAdd:hover { border-color: var(--cyan); background: color-mix(in srgb, var(--blue) 14%, transparent); color: var(--text); }
+
+
+@media (max-width: 900px) {
+  .page { padding-right: 16px; }
+  .workspace { grid-template-rows: minmax(360px, 1.7fr) minmax(220px, 1fr); }
+  .sectionHeader { align-items: flex-start; flex-direction: column; }
+  .sectionHeader .actions { width: 100%; justify-content: flex-start; }
+  .search { flex: 1; width: auto; min-width: 180px; }
+}
+
+@media (max-width: 620px) {
+  .page { padding: 12px 10px; }
+  .header { flex-direction: column; }
+  .grid { grid-template-columns: 1fr; }
+  .workspace { grid-template-rows: minmax(390px, 1.6fr) minmax(250px, 1fr); }
+  .sectionHeader .actions { align-items: stretch; flex-direction: column; }
+  .search { width: 100%; }
+  .table th, .table td { padding: 8px; }
+}
