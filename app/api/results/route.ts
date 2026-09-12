@@ -13,7 +13,7 @@ function bridgeOrigin() {
   return String(process.env.BLUE_VIRAL_APP_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/$/, "");
 }
 
-async function listLoggedFinals(): Promise<ResultRow[]> {
+async function listLoggedFinals(): Promise<{ rows: ResultRow[]; reachable: boolean }> {
   try {
     const response = await localBridgeFetch("/api/final-video-logs", {
       cache: "no-store",
@@ -21,9 +21,11 @@ async function listLoggedFinals(): Promise<ResultRow[]> {
       signal: AbortSignal.timeout(3_000),
     });
     const payload = await response.json() as { ok?: boolean; data?: { results?: ResultRow[] } };
-    return response.ok && payload.ok ? payload.data?.results || [] : [];
+    if (!response.ok || !payload.ok) return { rows: [], reachable: false };
+    return { rows: payload.data?.results || [], reachable: true };
   } catch {
-    return [];
+    // Down, not empty. The caller must be able to tell those apart before it filters anything out.
+    return { rows: [], reachable: false };
   }
 }
 
@@ -44,8 +46,38 @@ async function hideLoggedFinal(selector: { id?: string; queueItemId?: string | n
   }
 }
 
-function mergeLoggedFinals(databaseRows: ResultRow[], loggedRows: ResultRow[]) {
-  const knownQueues = new Set(databaseRows
+function mediaFilename(row: ResultRow) {
+  const direct = (row.metadata as { filename?: unknown } | undefined)?.filename;
+  if (typeof direct === "string" && direct) return direct.split("/").pop() || "";
+  const url = typeof row.outputUrl === "string" ? row.outputUrl : "";
+  if (!url) return "";
+  try {
+    return decodeURIComponent(url.split("?")[0].split("/").pop() || "");
+  } catch {
+    return url.split("?")[0].split("/").pop() || "";
+  }
+}
+
+// Results must show what is ON THIS MACHINE. The Bridge's "log finals" folder is the record of
+// the videos this install actually holds, so it decides what survives here.
+//
+// The database outlives the media: it carries rows from earlier runs and from other machines
+// whose files were cleaned up or were never copied across. Measured on this install - 82 result
+// rows, but only 25 of their files still existed, while the folder held 30 finished videos. The
+// page rendered every row regardless, so most cards were black frames that could never play, and
+// the count on the header did not match the folder at all.
+//
+// So: a database row is kept only when the Bridge reports a file for it, and every logged final
+// the database does not already cover is added. A Bridge that cannot be reached returns no list
+// at all - then nothing is filtered, because "the Bridge is down" must not read as "you have no
+// videos".
+function mergeLoggedFinals(databaseRows: ResultRow[], loggedRows: ResultRow[], bridgeReachable: boolean) {
+  const onDisk = new Set(loggedRows.map(mediaFilename).filter(Boolean));
+  const liveRows = bridgeReachable && onDisk.size > 0
+    ? databaseRows.filter((row) => onDisk.has(mediaFilename(row)))
+    : databaseRows;
+
+  const knownQueues = new Set(liveRows
     .map((row) => row.queueItemId)
     .filter((value): value is string => typeof value === "string" && value.length > 0));
   const newestMissingByQueue = new Map<string, ResultRow>();
@@ -56,14 +88,26 @@ function mergeLoggedFinals(databaseRows: ResultRow[], loggedRows: ResultRow[]) {
     const current = newestMissingByQueue.get(key);
     if (!current || String(row.createdAt || "") > String(current.createdAt || "")) newestMissingByQueue.set(key, row);
   }
-  return [...databaseRows, ...newestMissingByQueue.values()]
+  return [...liveRows, ...newestMissingByQueue.values()]
     .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
 }
 
 export async function GET() {
   try {
-    const [databaseRows, loggedRows] = await Promise.all([listResults(), listLoggedFinals()]);
-    return apiSuccess({ results: mergeLoggedFinals(databaseRows, loggedRows) });
+    // The database is not allowed to take the folder down with it. On a machine where D1 has not
+    // been migrated yet - a fresh install, a moved Portable - listResults() throws, and this whole
+    // endpoint used to fail with it, so a Results page that had 30 perfectly good videos sitting
+    // in "Generated Media\log finals" rendered as empty. The folder is local truth and must
+    // still be served when the database cannot be read.
+    const [databaseSettled, logged] = await Promise.all([
+      listResults().then((rows) => ({ rows, ok: true })).catch(() => ({ rows: [] as ResultRow[], ok: false })),
+      listLoggedFinals(),
+    ]);
+    if (!databaseSettled.ok && !logged.reachable) {
+      // Neither source answered - that is a real failure, not an empty library.
+      throw new DataError(503, "RESULTS_UNAVAILABLE", "อ่านผลลัพธ์ไม่ได้: ทั้งฐานข้อมูลและ Bridge ไม่ตอบสนอง");
+    }
+    return apiSuccess({ results: mergeLoggedFinals(databaseSettled.rows, logged.rows, logged.reachable) });
   } catch (error) {
     return apiError(error);
   }

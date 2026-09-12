@@ -163,14 +163,14 @@ The WebSocket upgrade rejects missing origins and every other extension ID. For
 an intentional legacy/development build, set a comma-separated exact allowlist
 in `BLUE_VIRAL_EXTENSION_IDS` before starting the Bridge. Never use a wildcard.
 
-Because Main Extension version 0.15.3 and Support Extension version 0.1.0 use protocol v4, role-specific capability negotiation, stable keys, and the `scripting` permission,
+Because Main Extension version 0.17.9 (builds from 0.15.3 up are accepted) and Support Extension version 0.1.0 use protocol v4, role-specific capability negotiation, stable keys, and the `scripting` permission,
 remove an older unpacked Blue Viral extension once, then use **Load unpacked**
 on the `extension` folder again and approve the permission. Subsequent updates
 can use **Reload** normally.
 
-Main version 0.15.3 and TikTok Sub version 0.1.0 use correlated `ext.ping`/`ext.pong` liveness frames without
+Main version 0.17.9 and TikTok Sub version 0.1.0 use correlated `ext.ping`/`ext.pong` liveness frames without
 advertising heartbeat frames as job capabilities. The Extension alarm runs every 0.5 minute and the
-Bridge probes every 15 seconds with a 10-second pong timeout. A main runner is
+Bridge probes every 15 seconds with a 10-second pong deadline, never terminating a socket that has a command in flight and otherwise requiring three consecutive misses. A main runner is
 pinned to one `installId`; before a captcha/media stage it waits at most 45
 seconds for that same profile to reconnect. Safe status diagnostics contain
 only timestamps, reconnect count, numeric close code, and close category.

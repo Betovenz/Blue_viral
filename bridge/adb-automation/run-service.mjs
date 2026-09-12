@@ -98,7 +98,7 @@ async function runPostOnce(deviceId, cfg, selectedMediaOrder, appBaseUrl, log) {
       const media = resolved[mediaIndex];
       if (isStopRequested(deviceId)) break;
       try {
-        await postFlow(deviceId, media, cfg, { log });
+        await postFlow(deviceId, media, { ...cfg, appBaseUrl }, { log });
       } catch (error) {
         log(`Post: ข้าม "${media.title}" — ${error instanceof Error ? error.message : String(error)}`);
       }

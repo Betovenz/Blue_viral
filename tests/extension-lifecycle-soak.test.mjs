@@ -6,10 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
+import { freePort } from "./helpers/free-port.mjs";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
 const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "blue-viral-lifecycle-soak-"));
-const port = 18787;
+
+// The port is asked of the OS, never hardcoded: this file spawns the Bridge with
+// BLUE_VIRAL_BRIDGE_PORT set, which disables its scan-forward recovery, so a clash kills the
+// Bridge outright. See tests/helpers/free-port.mjs for the full story.
+const port = await freePort();
 const installId = "install-lifecycle-soak";
 const capabilities = ["ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok", "scanTikTokProfile", "publishTikTok"];
 let child;
@@ -34,7 +39,7 @@ function connectExtension({ disconnectOnFirstCommand = false } = {}) {
         v: 4,
         type: "ext.hello",
         jobId: null,
-        data: { installId, profileLabel: "Chrome Soak", extensionRole: "main", version: "0.15.3", protocolVersion: 4, capabilities },
+        data: { installId, profileLabel: "Chrome Soak", extensionRole: "main", version: "0.17.9", protocolVersion: 4, capabilities },
       }));
       resolve(socket);
     });

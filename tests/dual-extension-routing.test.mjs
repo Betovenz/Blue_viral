@@ -6,9 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
+import { freePort } from "./helpers/free-port.mjs";
 
 const root = await mkdtemp(path.join(os.tmpdir(), "blue-viral-dual-extension-"));
-const port = 19_000 + (process.pid % 1_000);
+const port = await freePort();
 const projectRoot = path.resolve(import.meta.dirname, "..");
 const sockets = [];
 let child;
@@ -18,8 +19,8 @@ const contracts = {
   main: {
     id: "main-dual-extension",
     origin: "chrome-extension://abebkgfmahkkinfhbdajoonheejabmon",
-    version: "0.15.3",
-    capabilities: ["ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok", "scanTikTokProfile", "publishTikTok"],
+    version: "0.17.9",
+    capabilities: ["ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok", "scanTikTokProfile", "publishTikTok", "flowRoomCreate", "flowWebTokens"],
   },
   tiktok: {
     id: "tiktok-dual-extension",

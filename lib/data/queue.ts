@@ -392,6 +392,9 @@ export async function prepareQueueRuntimePlan(queueItemId: string) {
   return {
     queueItemId, projectId: String(item.projectId), provider: String(item.provider), title: String(item.title || "Blue Viral"),
     career, tone: String(content.tone || ""), storyType: String(content.storyType || ""), summary: String(item.summary || ""),
+    // Already computed above for the character prompt; returned so the runner can stamp it on
+    // the Final video log, which is what lets distribution match a clip to a device's gender.
+    gender,
     cinematicMood: String(content.cinematicMood || snapshot.cinematicMood || ""),
     customMood: String(content.customMood || snapshot.customMood || ""), sceneCount: requestedSceneCount,
     requiresSharedCharacter: item.provider === "google-flow",

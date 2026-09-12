@@ -13,6 +13,7 @@ import { useExtensionBridgeStatus } from "@/lib/client/extension-status";
 import { localBridgeFetch } from "@/lib/client/local-bridge";
 import { resolveDashboardVideoSummary } from "@/lib/data/dashboard-video-summary.mjs";
 import { CINEMATIC_MOODS } from "@/lib/data/create-project-settings.mjs";
+import { usableCareerDevices } from "@/lib/data/device-career-plan.mjs";
 import { AppShell, GoogleGIcon, GrokLogo, ProviderBadge } from "./ui";
 import { ConfirmDeleteModal, ModalFrame, VideoModal, VideoPlayButton } from "./shared-modals";
 import { DraftsModal } from "./drafts-modal";
@@ -256,6 +257,14 @@ export default function DashboardClient() {
   const [autoPlayCount, setAutoPlayCount] = useState("1");
   const [autoPlaySceneCount, setAutoPlaySceneCount] = useState(1);
   const [autoPlayMood, setAutoPlayMood] = useState("random");
+  // "random" is the default and sits at the top of the list, matching the mood selector above
+  // it. The API keeps randomising per project when this is "random", so a run of 10 projects
+  // still gets a mix rather than one coin flip applied to all of them.
+  const [autoPlayGender, setAutoPlayGender] = useState("random");
+  // Careers come from Device Manager instead of the text box. The device list is loaded when the
+  // panel opens rather than kept live: it only has to be right at the moment Auto Play is fired.
+  const [autoPlayCareerFromDevice, setAutoPlayCareerFromDevice] = useState(false);
+  const [careerDevices, setCareerDevices] = useState<Array<{ serial: string; career: string; gender: string; authorized: boolean }>>([]);
   const [autoPlayVideoModel, setAutoPlayVideoModel] = useState<VideoModel>("abra_r2v_10s");
   const [autoPlayPromptMode, setAutoPlayPromptMode] = useState<"local-template" | "api-assisted">("local-template");
   const [promptApiReady, setPromptApiReady] = useState(false);
@@ -470,15 +479,41 @@ export default function DashboardClient() {
 
   const autoPlayCountValue = Math.min(100, Math.max(1, parseInt(autoPlayCount, 10) || 1));
 
+  // Only devices that are authorized AND have a career typed in can contribute one, so the panel
+  // counts those rather than every connected phone - otherwise the caption would promise careers
+  // that do not exist and Auto Play would quietly fall back to random ones.
+  const usableCareerDeviceList = useMemo(() => usableCareerDevices(careerDevices), [careerDevices]);
+
+  const openAutoPlay = async () => {
+    setAutoPlayOpen(true);
+    try {
+      const response = await fetch("/api/device-registry", { cache: "no-store" });
+      const payload = await response.json() as { ok?: boolean; data?: { devices?: Record<string, { career?: string; gender?: string; authorized?: boolean }> } };
+      const devices = payload?.data?.devices;
+      if (!response.ok || !payload.ok || !devices) return;
+      setCareerDevices(Object.entries(devices).map(([serial, entry]) => ({
+        serial,
+        career: String(entry?.career || ""),
+        gender: String(entry?.gender || ""),
+        authorized: entry?.authorized !== false,
+      })));
+    } catch {
+      // Bridge down: the switch simply reports no usable device instead of failing the panel.
+      setCareerDevices([]);
+    }
+  };
+
   const autoPlay = async () => {
     await api("/api/autoplay", {
       method: "POST",
       body: JSON.stringify({
         provider: autoProvider,
         career: autoPlayCareer.trim() || undefined,
+        deviceCareers: autoPlayCareerFromDevice ? careerDevices : undefined,
         count: autoPlayCountValue,
         sceneCount: autoPlaySceneCount,
         cinematicMood: autoPlayMood,
+        gender: autoPlayGender,
         videoModel: autoProvider === "google-flow" ? autoPlayVideoModel : undefined,
         videoPromptMode: autoPlayPromptMode,
       }),
@@ -577,7 +612,7 @@ export default function DashboardClient() {
                 <button type="button" className="primary" disabled={Boolean(busy) || !extensionConnected || !queue.some((item) => item.status === "queued")} onClick={() => void perform("run", runNext)}><Play />{busy === "run" ? "กำลังเริ่ม..." : "Run All"}</button>
                 {processingItems.length > 0 && <button type="button" className="stop" disabled={busy === "stop"} onClick={() => void perform("stop", stopProcessing, `ส่งคำสั่งหยุด ${processingItems.length} Queue Runner แล้ว`)}><CirclePause />{busy === "stop" ? "กำลังหยุด..." : <>Stop All <b>{processingItems.length}</b></>}</button>}
                 {retryableQueue.length > 0 && <button type="button" className="retry" disabled={Boolean(busy)} onClick={() => void perform("retry-all", retryAll)}><RefreshCcw />{busy === "retry-all" ? "กำลัง Retry..." : <>Retry All <b>{retryableQueue.length}</b></>}</button>}
-                <button type="button" className="bv2-autoplay" disabled={Boolean(busy)} title={`Auto Play ด้วย ${autoProvider === "grok" ? "Grok" : "Flow"}`} onClick={() => setAutoPlayOpen(true)}><Shuffle />Auto Play</button>
+                <button type="button" className="bv2-autoplay" disabled={Boolean(busy)} title={`Auto Play ด้วย ${autoProvider === "grok" ? "Grok" : "Flow"}`} onClick={() => void openAutoPlay()}><Shuffle />Auto Play</button>
                 {manageMode && liveSelectedQueueIds.length > 0 && <button type="button" className="bulk-delete" disabled={Boolean(busy)} onClick={() => { setBulkDeleteError(""); setBulkDeleteOpen(true); }}><Trash2 />ลบที่เลือก ({liveSelectedQueueIds.length})</button>}
                 <button type="button" className={manageMode ? "manage active" : "manage"} disabled={Boolean(busy)} onClick={() => setManageMode((value) => { if (value) setSelectedQueueIds([]); return !value; })}><Settings2 />จัดการคิว</button>
               </div>
@@ -711,21 +746,68 @@ export default function DashboardClient() {
       </div>
       <ModalFrame open={autoPlayOpen} title="Auto Play — สุ่มสร้าง Project" onClose={() => setAutoPlayOpen(false)} className="bv2-autoplay-modal">
         <div className="bv2-autoplay-form">
-          <label>
-            <span>อาชีพ</span>
-            <input value={autoPlayCareer} onChange={(event) => setAutoPlayCareer(event.target.value)} placeholder="ไม่กรอก = สุ่มอาชีพ" />
-          </label>
-          <label>
-            <span>จำนวน Project</span>
-            <input inputMode="numeric" value={autoPlayCount} onChange={(event) => setAutoPlayCount(event.target.value.replace(/[^0-9]/g, ""))} placeholder="ไม่กรอก = 1" />
-          </label>
-          <label>
-            <span>อารมณ์ภาพยนตร์</span>
-            <select className="bv2-autoplay-select" value={autoPlayMood} onChange={(event) => setAutoPlayMood(event.target.value)}>
-              <option value="random">สุ่มอารมณ์</option>
-              {CINEMATIC_MOODS.filter((mood) => mood !== "อื่นๆ").map((mood) => <option key={mood} value={mood}>{mood}</option>)}
-            </select>
-          </label>
+          {/* Career source, side by side: type one, or take them from Device Manager. The switch
+              wins when it is on - the text box is left readable but ignored, and the caption says
+              so, rather than silently discarding what the operator typed. */}
+          <div className="bv2-autoplay-row">
+            <label>
+              <span>อาชีพ</span>
+              <input
+                value={autoPlayCareer}
+                onChange={(event) => setAutoPlayCareer(event.target.value)}
+                placeholder="ไม่กรอก = สุ่มอาชีพ"
+                disabled={autoPlayCareerFromDevice}
+              />
+            </label>
+            <label>
+              <span>อาชีพจาก Device</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoPlayCareerFromDevice}
+                className={`bv2-autoplay-switch${autoPlayCareerFromDevice ? " on" : ""}`}
+                disabled={!autoPlayCareerFromDevice && usableCareerDeviceList.length === 0}
+                onClick={() => setAutoPlayCareerFromDevice((value) => !value)}
+              >
+                <span>{autoPlayCareerFromDevice ? "เปิดใช้งาน" : "ปิดอยู่"}</span>
+                <i aria-hidden="true" />
+              </button>
+            </label>
+          </div>
+          <p className="bv2-autoplay-hint">
+            {usableCareerDeviceList.length === 0
+              ? "ยังไม่มี Device ที่ตั้งอาชีพไว้ — ตั้งได้ที่หน้า Device Manager"
+              : autoPlayCareerFromDevice
+                ? `ใช้อาชีพและเพศจาก ${usableCareerDeviceList.length} Device · แจกให้ครบทุกเครื่องก่อน แล้วที่เหลือสุ่มแบบไม่ซ้ำเครื่อง`
+                : `มี ${usableCareerDeviceList.length} Device ที่ตั้งอาชีพไว้`}
+          </p>
+          {/* The two "what kind of story" choices sit side by side because they are read
+              together; the count below is a separate decision. */}
+          <div className="bv2-autoplay-row">
+            <label>
+              <span>อารมณ์ภาพยนตร์</span>
+              <select className="bv2-autoplay-select" value={autoPlayMood} onChange={(event) => setAutoPlayMood(event.target.value)}>
+                <option value="random">สุ่มอารมณ์</option>
+                {CINEMATIC_MOODS.filter((mood) => mood !== "อื่นๆ").map((mood) => <option key={mood} value={mood}>{mood}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>เพศตัวละคร</span>
+              <select className="bv2-autoplay-select" value={autoPlayGender} onChange={(event) => setAutoPlayGender(event.target.value)}>
+                <option value="random">สุ่มเพศ</option>
+                <option value="male">ชาย</option>
+                <option value="female">หญิง</option>
+              </select>
+            </label>
+          </div>
+          {/* Same grid as the row above with the second cell left empty, so the box lines up
+              exactly with the column over it instead of being centred or eyeballed to a width. */}
+          <div className="bv2-autoplay-row">
+            <label>
+              <span>จำนวน Project</span>
+              <input inputMode="numeric" value={autoPlayCount} onChange={(event) => setAutoPlayCount(event.target.value.replace(/[^0-9]/g, ""))} placeholder="ไม่กรอก = 1" />
+            </label>
+          </div>
           <div className="bv2-autoplay-mode">
             <span>จำนวนฉาก</span>
             <div className="cp-stepper">

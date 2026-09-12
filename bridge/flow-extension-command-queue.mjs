@@ -1,4 +1,15 @@
-const DEFAULT_SERIAL_ACTIONS = new Set(["ensureFlowTab", "mintCaptcha", "refreshCaptcha"]);
+// Only refreshCaptcha is serialized. It NAVIGATES the shared Flow tab, so two concurrent
+// refreshes would issue overlapping navigations on the same tab and corrupt its state.
+//
+// ensureFlowTab and mintCaptcha used to be in here too, and that was the throughput ceiling:
+// every generation had to wait for every other one before it could even ask for a token, so
+// N concurrent jobs cost N x (tab work + mint) in series. Minting does not need the lock -
+// grecaptcha.enterprise.execute is just a script call against a page that is already loaded,
+// and concurrent mints against one shared tab are exactly how the reference implementation
+// (Aotutik/build_no_login) runs 10 parallel jobs without trouble. Tab CREATION is still
+// deduped inside the Extension by an in-flight promise, which is the part that actually needs
+// protecting - not the mint.
+const DEFAULT_SERIAL_ACTIONS = new Set(["refreshCaptcha"]);
 
 export function createSerializedFlowExtensionCommand(dispatch, { serialActions = DEFAULT_SERIAL_ACTIONS } = {}) {
   if (typeof dispatch !== "function") throw new Error("Extension command dispatch is required");

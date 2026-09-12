@@ -99,7 +99,7 @@ export default function LoginClient() {
             </button>
           </form>
 
-          <p className={styles.footer}>© 2026 TEAM BKODE · v 0.1.0 Beta</p>
+          <p className={styles.footer}>© 2026 TEAM BKODE · v 0.1.1 Beta</p>
         </div>
       </div>
     </div>

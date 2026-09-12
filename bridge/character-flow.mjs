@@ -201,10 +201,19 @@ async function withAccountStoreLock(filename, operation) {
 
 let accountCursor = 0;
 
-function flowLoginRequired(stage = "flow.connection") {
+// `detail` carries the reason the capture actually failed.
+//
+// Every non-disconnect failure of harvestLabs used to be flattened into a bare "please sign in to
+// Google Flow", which is only sometimes true - a tab that would not load, a blocked injection, a
+// timeout and a genuinely signed-out session all produced the same sentence. That is how a real
+// bug (a missing function in the Extension) went on reading as a login problem for two builds,
+// and it is why "Flow will not connect" on another machine cannot be diagnosed remotely today.
+// The message still leads with the actionable instruction; the cause is appended when there is one.
+function flowLoginRequired(stage = "flow.connection", detail = "") {
+  const reason = String(detail || "").trim().slice(0, 200);
   return new CharacterFlowError(
     "FLOW_LOGIN_REQUIRED",
-    "กรุณาเข้าสู่ระบบ Google Flow",
+    reason ? `กรุณาเข้าสู่ระบบ Google Flow (${reason})` : "กรุณาเข้าสู่ระบบ Google Flow",
     { status: 401, stage, retryable: false },
   );
 }
@@ -389,9 +398,13 @@ export async function connectFlowAccount({
         { status: 503, stage: "extension.connect", retryable: true },
       );
     }
-    throw flowLoginRequired("flow.capture");
+    throw flowLoginRequired("flow.capture", message);
   }
-  if (!captured?.ok || captured?.requiresLogin) throw flowLoginRequired("flow.capture");
+  // requiresLogin is the Extension's own verdict that no session cookie exists - that one really
+  // is "sign in". Anything else here is a capture that failed for a different reason.
+  if (!captured?.ok || captured?.requiresLogin) {
+    throw flowLoginRequired("flow.capture", captured?.requiresLogin ? "" : String(captured?.error || "capture returned no session"));
+  }
   const capturedInstallId = safeAccountId(captured.installId);
   if (!capturedInstallId || (expectedInstallId && capturedInstallId !== expectedInstallId)) {
     throw new CharacterFlowError(
@@ -1100,8 +1113,9 @@ export async function runCharacterGenerate(input, {
   await executeExtension(
     extensionCommand,
     "ensureFlowTab",
-    { provider: "google_flow" },
-    30_000,
+    // The room, so the tab is parked where grecaptcha actually loads - the home page carries none.
+    { provider: "google_flow", projectId },
+    90_000,
     "extension.ensureTab",
   );
 
@@ -1113,8 +1127,9 @@ export async function runCharacterGenerate(input, {
         provider: "google_flow",
         siteKey: FLOW_SITE_KEY,
         captchaAction: FLOW_CAPTCHA_ACTION,
+        projectId,
       },
-      30_000,
+      150_000,
       "captcha.mint",
     );
     if (!asNonEmptyString(result.token)) {

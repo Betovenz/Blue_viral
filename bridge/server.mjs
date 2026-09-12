@@ -22,6 +22,7 @@ import { grokSessionCredentials, grokSessionStatus, persistGrokSession } from ".
 import { getPageSettings, overwritePageSettings } from "./page-settings-store.mjs";
 import { deleteCharacterLog, getCharacterLog, overwriteCharacterLog } from "./character-log-store.mjs";
 import { deleteFinalVideoLogs, listFinalVideoLogs, migrateGeneratedMediaLayout, reconcileFinalVideoLogs } from "./final-video-log-store.mjs";
+import { importDeviceRegistry, listDeviceRegistry, removeDeviceRegistryEntry, saveDeviceRegistry } from "./device-registry-store.mjs";
 import { assertPromptApiKeyConfigured, deleteApiKey, getApiKeyStatus, saveApiKeys, testApiKey } from "./api-key-store.mjs";
 import { generateTikTokCopy } from "./content-assistant.mjs";
 import { normalizeTikTokPostCopy } from "../lib/data/tiktok-copy-randomizer.mjs";
@@ -46,6 +47,8 @@ import { assertStoryboardVideoCompatibility, isCreditFreeFlowVideoModel, resolve
 import {
   EXTENSION_PROTOCOL_VERSION,
   EXPECTED_EXTENSION_VERSION,
+  MINIMUM_SUPPORTED_EXTENSION_VERSION,
+  MINIMUM_SUPPORTED_TIKTOK_EXTENSION_VERSION,
   EXPECTED_TIKTOK_EXTENSION_VERSION,
   MAIN_EXTENSION_ROLE,
   TIKTOK_EXTENSION_ROLE,
@@ -74,6 +77,7 @@ const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_TIKTOK_UPLOAD_BYTES = 512 * 1024 * 1024;
 const ALLOWED_ACTIONS = new Set([
   "ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok", "scanTikTokProfile", "publishTikTok",
+  "flowRoomCreate", "flowWebTokens",
 ]);
 const ALLOWED_PROVIDERS = new Set(["google_flow", "grok", "tiktok"]);
 const CONFIGURED_APP_PORT = Number(process.env.BLUE_VIRAL_APP_URL?.match(/:(\d+)$/)?.[1] || process.env.PORT || 3000) || 3000;
@@ -347,14 +351,35 @@ async function command(action, data = {}, timeoutMs = 10_000, installId = "", op
   delete commandData.__blueViralWake;
   let selected = resolveExtension(installId, { role });
   let wake = null;
+  // Wake IMMEDIATELY when the Extension is not answering - no grace period, no waiting for the
+  // service worker to come back on its own. A version of this waited ~35s first, on the theory
+  // that an MV3 worker teardown is only a nap; that starved the real purpose of waking, which
+  // is to put a live Flow page in front of the Extension. A stalled Flow tab never recovers by
+  // itself, so a run that hit one just stopped until the page was refreshed by hand.
+  //
+  // The tab pile-up that motivated the delay had a different cause and is fixed at its root:
+  // the Flow tab matcher now recognises flow.google.com, so ensureCharacterFlowTab reuses the
+  // existing tab.
   if (!selected) {
-    const recovered = await browserProfileWake.wake(action, commandData, installId, {
-      timeoutMs: Math.max(graceMs, 18_000),
-      signal: options.signal,
-      role,
-    });
-    selected = recovered;
-    wake = recovered.wake;
+    try {
+      const recovered = await browserProfileWake.wake(action, commandData, installId, {
+        timeoutMs: Math.max(graceMs, 18_000),
+        signal: options.signal,
+        role,
+      });
+      selected = recovered;
+      wake = recovered.wake;
+    } catch (error) {
+      // A failed wake must not take every concurrent job down with it. Waking is coalesced, so
+      // ten jobs in flight share ONE wake - and when that wake reported "the requested profile
+      // did not reconnect", all ten failed together at the same instant with the same message
+      // (measured: 10/10 image jobs dead at 105.7s, while the same job run alone succeeded in
+      // 46.3s). The Extension is frequently back by the time the wake gives up, so re-resolve
+      // before believing the wake's verdict.
+      if (options.signal?.aborted) throw error;
+      selected = resolveExtension(installId, { role });
+      if (!selected) throw error;
+    }
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -382,6 +407,25 @@ async function command(action, data = {}, timeoutMs = 10_000, installId = "", op
 // serialise the shared labs.google tab and reCAPTCHA operations per Extension profile.
 const serializedFlowExtensionCommand = createSerializedFlowExtensionCommand(command);
 
+// One late pong used to kill the connection outright. That is far too trigger-happy: the
+// Extension is a single MV3 service worker, and a legitimate command can keep it busy well past
+// this timeout - mintCaptcha waits up to 35s for Flow's lazily-loaded grecaptcha, refreshCaptcha
+// navigates the tab twice. terminate() closes the socket abruptly, which the Extension sees as
+// close code 1006, and whatever command was running dies with "extension disconnected while the
+// command was running", costing a browser-profile wake and a retry of the generation step.
+//
+// Measured on a 6-project concurrent run: 8 drops in 19 minutes, all close code 1006, one a
+// 90-second outage - the watchdog was causing more failures than the fault it watched for. So:
+// never terminate a socket that has a command in flight, and otherwise require several
+// consecutive misses (~45s, matching EXTENSION_RECONNECT_GRACE_MS) before giving up on it.
+const HEARTBEAT_MISS_LIMIT = 3;
+const heartbeatMisses = new WeakMap();
+
+function socketHasPendingCommand(socket) {
+  for (const job of pending.values()) if (job.socket === socket) return true;
+  return false;
+}
+
 function sendBridgeHeartbeat(socket) {
   if (socket.readyState !== WebSocket.OPEN || [...heartbeatPending.values()].some((row) => row.socket === socket)) return;
   const jobId = `heartbeat-bridge-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
@@ -397,6 +441,19 @@ function sendBridgeHeartbeat(socket) {
   }
   const timer = setTimeout(() => {
     heartbeatPending.delete(jobId);
+    if (socketHasPendingCommand(socket)) {
+      // Busy, not dead. The command's own timeout is what decides that one.
+      heartbeatMisses.set(socket, 0);
+      return;
+    }
+    const misses = (heartbeatMisses.get(socket) || 0) + 1;
+    heartbeatMisses.set(socket, misses);
+    if (misses < HEARTBEAT_MISS_LIMIT) {
+      console.warn(`[Blue Viral] extension.heartbeat: missed pong ${misses}/${HEARTBEAT_MISS_LIMIT}`);
+      return;
+    }
+    console.warn(`[Blue Viral] extension.heartbeat: terminating idle socket after ${misses} missed pongs`);
+    heartbeatMisses.delete(socket);
     try { socket.terminate(); } catch {}
   }, HEARTBEAT_TIMEOUT_MS);
   timer.unref?.();
@@ -483,7 +540,22 @@ function combinedTikTokCompatibility() {
 
 function preferredExtensionInstallId(requestedInstallId = "") {
   const requested = String(requestedInstallId || "").trim();
-  if (requested) return requested;
+  if (requested) {
+    // The Extension mints a NEW installId every time it is reloaded, so an id captured before a
+    // reload is dead the moment the Extension comes back under a different one. Returning it
+    // verbatim made every caller ask for a corpse: resolveExtension() found nothing, wake()
+    // launched the browser and then sat waiting for an install that could never reconnect, and
+    // each of those attempts left a fresh Flow tab behind. liveInstallId() remaps a retired id
+    // onto the Extension that is actually live in the same browser profile - the same repair
+    // the TikTok path already does.
+    const live = browserProfileWake.liveInstallId(requested) || "";
+    if (live && live !== requested) return live;
+    if (resolveExtension(requested)) return requested;
+    // Requested id is not connected and has no live twin: fall through to whatever IS connected
+    // rather than insisting on one that cannot answer.
+    const active = activeExtensionInstallId();
+    return active || requested;
+  }
   const active = activeExtensionInstallId();
   if (active) return active;
   return extensionProfiles()
@@ -774,9 +846,19 @@ const server = http.createServer(async (request, response) => {
       startedAt: BRIDGE_STARTED_AT,
       extensionConnected: extensionCompatibility().ok,
       extensionVersion: EXPECTED_EXTENSION_VERSION,
+      // The Extension does its OWN discovery check against this payload and used to require an
+      // exact match on extensionVersion, so relaxing the gate on the Bridge side alone left an
+      // older build unable to even find the port. Advertising the floor lets a version-aware
+      // Extension see that it is inside the supported range; older builds ignore these fields
+      // and keep comparing extensionVersion exactly, which is why they still need an exact match.
+      extensionVersionMinimum: MINIMUM_SUPPORTED_EXTENSION_VERSION,
       extensionVersions: {
         main: EXPECTED_EXTENSION_VERSION,
         tiktok: EXPECTED_TIKTOK_EXTENSION_VERSION,
+      },
+      extensionVersionsMinimum: {
+        main: MINIMUM_SUPPORTED_EXTENSION_VERSION,
+        tiktok: MINIMUM_SUPPORTED_TIKTOK_EXTENSION_VERSION,
       },
     }, origin);
   }
@@ -797,6 +879,46 @@ const server = http.createServer(async (request, response) => {
         queueItemId: url.searchParams.get("queueItemId"),
       });
       return json(response, 200, { ok: true, data }, origin);
+    } catch (error) {
+      return json(response, 400, { ok: false, error: cleanError(error) }, origin);
+    }
+  }
+  // Device Manager's per-phone registry. It lived in the browser's localStorage, which is keyed
+  // by origin, so a new port or a repackaged build silently wiped every nickname, career, gender
+  // and authorization - and the same phones then reappeared as brand-new devices.
+  if (request.method === "GET" && url.pathname === "/api/device-registry") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    try {
+      return json(response, 200, { ok: true, data: listDeviceRegistry() }, origin);
+    } catch (error) {
+      return json(response, 500, { ok: false, error: cleanError(error) }, origin);
+    }
+  }
+  if (request.method === "PUT" && url.pathname === "/api/device-registry") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    try {
+      const input = await body(request);
+      const entry = saveDeviceRegistry(String(input.serial || ""), input.entry && typeof input.entry === "object" ? input.entry : {});
+      return json(response, 200, { ok: true, data: { entry } }, origin);
+    } catch (error) {
+      return json(response, 400, { ok: false, error: cleanError(error) }, origin);
+    }
+  }
+  if (request.method === "POST" && url.pathname === "/api/device-registry/import") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    try {
+      const input = await body(request);
+      const data = importDeviceRegistry(input.devices && typeof input.devices === "object" ? input.devices : {});
+      return json(response, 200, { ok: true, data }, origin);
+    } catch (error) {
+      return json(response, 400, { ok: false, error: cleanError(error) }, origin);
+    }
+  }
+  if (request.method === "DELETE" && url.pathname === "/api/device-registry") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    try {
+      const removed = removeDeviceRegistryEntry(url.searchParams.get("serial") || "");
+      return json(response, 200, { ok: true, data: { removed } }, origin);
     } catch (error) {
       return json(response, 400, { ok: false, error: cleanError(error) }, origin);
     }
@@ -1313,6 +1435,67 @@ const server = http.createServer(async (request, response) => {
       return json(response, failure.status, { ...failure.body, data }, origin);
     }
   }
+  // A/B harness for Flow's new batchexecute room-creation RPC (jHPbke on flow.google.com).
+  //   ?mode=A - the Extension performs the call inside the Flow page.
+  //   ?mode=B - the Extension only reads the page's at/f.sid/bl and THIS process calls Flow,
+  //             which is how the old labs.google integration was built.
+  // Same input, same output shape, so the two can be compared directly on a real account.
+  if (request.method === "POST" && url.pathname === "/api/flow/create-room") {
+    if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
+    const startedAt = Date.now();
+    try {
+      const input = await body(request);
+      const mode = String(input.mode || "A").toUpperCase() === "B" ? "B" : "A";
+      const title = String(input.title || `Blue Viral ${new Date().toISOString().slice(0, 16)}`).slice(0, 120);
+      const installId = preferredExtensionInstallId(String(input.installId || ""));
+
+      if (mode === "A") {
+        const data = await command("flowRoomCreate", { title }, 90_000, installId);
+        return json(response, 200, { ok: true, mode, ms: Date.now() - startedAt, ...data }, origin);
+      }
+
+      const tokens = await command("flowWebTokens", {}, 60_000, installId);
+      const account = (await selectFlowAccount({ extensionInstallId: installId, advanceCursor: false })).account;
+      const cookie = String(account?.cookie || "");
+      if (!cookie) throw new Error("no Flow cookie stored for this profile");
+
+      const params = new URLSearchParams({
+        rpcids: "jHPbke",
+        "source-path": "/",
+        bl: String(tokens.bl || ""),
+        hl: String(tokens.hl || "en"),
+        _reqid: String(Math.floor(Math.random() * 900000) + 100000),
+        rt: "c",
+      });
+      if (tokens.sid) params.set("f.sid", String(tokens.sid));
+      const inner = JSON.stringify(["projects/*", [null, [title]], [null, 22]]);
+      const freq = JSON.stringify([[["jHPbke", inner, null, "generic"]]]);
+
+      const flowResponse = await fetch(`https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?${params}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "X-Same-Domain": "1",
+          Origin: "https://flow.google.com",
+          Referer: "https://flow.google.com/",
+          Cookie: cookie,
+        },
+        body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(String(tokens.at || ""))}&`,
+        signal: AbortSignal.timeout(60_000),
+      });
+      const text = await flowResponse.text();
+      if (!flowResponse.ok) throw new Error(`Flow returned HTTP ${flowResponse.status}: ${text.slice(0, 200)}`);
+      const frame = /\["wrb\.fr","jHPbke","((?:\\.|[^"\\])*)"/s.exec(text);
+      if (!frame) throw new Error(`jHPbke frame not found: ${text.slice(0, 200)}`);
+      const payload = JSON.parse(JSON.parse(`"${frame[1]}"`));
+      const projectId = Array.isArray(payload) ? String(payload[0] || "") : "";
+      if (!projectId) throw new Error(`no projectId in response: ${text.slice(0, 200)}`);
+      return json(response, 200, { ok: true, mode, ms: Date.now() - startedAt, projectId, title }, origin);
+    } catch (error) {
+      return json(response, 200, { ok: false, ms: Date.now() - startedAt, error: cleanError(error) }, origin);
+    }
+  }
+
   if (request.method === "POST" && url.pathname === "/api/extension/command") {
     if (!WEB_ORIGINS.has(origin)) return json(response, 403, { ok: false, error: "origin is not allowed" }, origin);
     try {
@@ -1621,6 +1804,7 @@ wss.on("connection", (socket) => {
         const heartbeat = heartbeatPending.get(message.jobId);
         heartbeatPending.delete(message.jobId);
         clearTimeout(heartbeat.timer);
+        heartbeatMisses.set(socket, 0);
         markExtensionHeartbeat(socket, "bridge");
       }
       if (message.type === "ext.status") {

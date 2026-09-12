@@ -99,7 +99,7 @@ export function AppShell({ active, children }: { active: string; children: React
         <FlowAccountSidebarStatus />
         <ExtensionSidebarStatus />
       </div>
-      <footer className="sidebar-footer"><small>© 2026 TEAM BKODE </small><small>v 0.1.0 Beta</small></footer>
+      <footer className="sidebar-footer"><small>© 2026 TEAM BKODE </small><small>v 0.1.2 Beta</small></footer>
     </aside>
     <div className="main-stage">
       <main className="main-canvas" style={{ width: `${canvasWidth}px`, height: `${CANVAS_DESIGN_HEIGHT}px`, transform: `scale(${scale})` }}>{children}</main>

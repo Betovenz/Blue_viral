@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Clock3, FolderOpen, Images, Pin, Play, RefreshCw, Settings as SettingsIcon } from "lucide-react";
 import { localAdbBridgeBaseUrl, localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
 import { ConfirmModal, ModalFrame, VideoModal } from "../shared-modals";
-import { fetchSchedule, fetchUsedMediaMap, saveSchedule } from "./adb-post-api";
+import { fetchAllSchedules, fetchSchedule, fetchUsedMediaMap, saveSchedule } from "./adb-post-api";
 import { readDeviceSettings, writeDeviceSettings } from "./device-settings-store";
 import styles from "./tiktok-adb.module.css";
 
@@ -13,10 +13,12 @@ type ResultRow = {
   projectTitle: string;
   outputUrl?: string | null;
   durationSeconds?: number | null;
+  gender?: string | null;
+  metadata?: { tiktokPosted?: boolean } | null;
   status: string;
 };
 
-type LibraryItem = { id: string; title: string; meta: string; previewSource: string };
+type LibraryItem = { id: string; title: string; meta: string; previewSource: string; gender: string; posted: boolean };
 // Replaces window.confirm() — see ConfirmModal in ../shared-modals.
 type PendingConfirm = { title: string; message: string; confirmLabel?: string; tone?: "danger" | "primary"; onConfirm: () => void };
 
@@ -43,6 +45,15 @@ function normalizeThai(value: string) {
   return String(value || "").toLowerCase().replace(/[\s็-๎]/g, "");
 }
 
+// A device and a clip are gender-compatible when either side is unset ("" = accepts anything)
+// or the two agree. Unset is deliberately permissive rather than a third value to match: clips
+// finished before the Final video log recorded a gender, and devices the operator has not
+// classified, must still be usable instead of silently dropping out of every split.
+function genderCompatible(deviceGender: string, clipGender: string) {
+  if (!deviceGender || !clipGender) return true;
+  return deviceGender === clipGender;
+}
+
 function careerMatchScore(career: string, title: string) {
   const wanted = normalizeThai(career);
   const haystack = normalizeThai(title);
@@ -60,7 +71,7 @@ type SettingsModalProps = {
   deviceLabel: string;
   hasSelectedDevice: boolean;
   currentDeviceSerial: string | null;
-  selectedDevices: { serial: string; label: string; career: string }[];
+  selectedDevices: { serial: string; label: string; career: string; gender: string }[];
   onLog: (message: string) => void;
   onOpenDevicePicker: () => void;
 };
@@ -111,7 +122,16 @@ export function SettingsModal({
       const payload = (await res.json()) as { ok?: boolean; data?: { results?: ResultRow[] } };
       if (!res.ok || !payload.ok) throw new Error("โหลดคลังไฟล์ไม่สำเร็จ");
       const rows = (payload.data?.results || []).filter((row) => row.status === "completed" && row.outputUrl);
-      setLibrary(rows.map((row) => ({ id: row.id, title: row.projectTitle, meta: formatDuration(row.durationSeconds), previewSource: row.outputUrl || "" })));
+      setLibrary(rows.map((row) => ({
+        id: row.id,
+        title: row.projectTitle,
+        meta: formatDuration(row.durationSeconds),
+        previewSource: row.outputUrl || "",
+        // "" for clips finished before the Final video log recorded a gender - those pair with
+        // any device rather than being excluded.
+        gender: row.gender === "male" || row.gender === "female" ? row.gender : "",
+        posted: Boolean(row.metadata?.tiktokPosted),
+      })));
     } catch (reason) {
       setLibraryError(reason instanceof Error ? reason.message : "โหลดคลังไฟล์ไม่สำเร็จ");
     } finally {
@@ -133,6 +153,8 @@ export function SettingsModal({
         id: file.path,
         title: file.name,
         meta: formatBytes(file.sizeBytes),
+        gender: "",
+        posted: false,
         previewSource: `${adbBaseUrl}/media?path=${encodeURIComponent(file.path)}`,
       })));
       onLog(`Settings: สแกนโฟลเดอร์ ${folderPath} — พบ ${payload.files?.length || 0} วิดีโอ`);
@@ -261,7 +283,9 @@ export function SettingsModal({
     // Keyed by item.id, not title — project titles collide often (multiple Auto Play runs
     // reuse the same career/story-type combo), which silently resolved to the wrong (or a
     // since-deleted) result. id is the real unique key results.id already provides.
-    const sourceFiles = uniqueFileNames(library.map((item) => item.id));
+    // Only clips that have not been posted yet. A posted clip is finished work - re-handing it
+    // out would repost the same video, which is exactly what "โพสต์แล้ว" is there to prevent.
+    const sourceFiles = uniqueFileNames(library.filter((item) => !item.posted).map((item) => item.id));
     if (!sourceFiles.length) {
       onLog("Settings: ยังไม่มีไฟล์สำหรับกระจายงาน");
       return;
@@ -269,21 +293,49 @@ export function SettingsModal({
     const perDevice = Math.max(1, Math.floor(distributeCount) || 1);
     setDistributing(true);
     const usedMediaMap = await fetchUsedMediaMap();
+    // Clips already sitting in SOME device's queue - including devices not selected here, and
+    // devices not even shown on this page. Per-device used-media only records what a device has
+    // already POSTED, so without this a clip queued on device A but not yet posted was still
+    // free to be handed to device B, and the same video would go out twice.
+    const alreadyQueued = new Set<string>();
+    try {
+      for (const [serial, schedule] of Object.entries(await fetchAllSchedules())) {
+        // A device being re-targeted right now is about to have its queue replaced, so what it
+        // currently holds must not block it from being given work.
+        if (selectedDevices.some((device) => device.serial === serial)) continue;
+        for (const id of schedule?.selectedMediaOrder || []) alreadyQueued.add(id);
+      }
+    } catch {
+      // Bridge unreachable: fall back to same-run + posted de-duplication rather than refusing
+      // to distribute at all.
+    }
     const titleById = new Map(library.map((item) => [item.id, item.title]));
+    const genderById = new Map(library.map((item) => [item.id, item.gender]));
     const assignedThisRun = new Set<string>();
     const assignments: { serial: string; mediaOrder: string[] }[] = [];
     let skippedDeviceCount = 0;
     let careerMatchCount = 0;
+    let genderMismatchCount = 0;
     for (const device of selectedDevices) {
       const usedByDevice = new Set(usedMediaMap[device.serial]?.used || []);
-      const available = sourceFiles.filter((fileName) => !assignedThisRun.has(fileName) && !usedByDevice.has(fileName));
+      const available = sourceFiles.filter((fileName) => (
+        !assignedThisRun.has(fileName) && !usedByDevice.has(fileName) && !alreadyQueued.has(fileName)
+      ));
       // Clips whose title names this device's career go first. This RANKS rather than filters:
       // a device still gets its full quota when nothing matches, instead of being skipped and
       // left with no work at all. Ties keep library order, so the result stays predictable.
-      const ranked = device.career
+      // Gender outranks career: a clip written for a woman on a phone presenting as a man is
+      // wrong in a way a mismatched career is not. Within each gender group, career ranking
+      // applies as before, and library order breaks remaining ties.
+      const ranked = (device.career || device.gender)
         ? available
-          .map((fileName, index) => ({ fileName, index, score: careerMatchScore(device.career, titleById.get(fileName) || "") }))
-          .sort((left, right) => right.score - left.score || left.index - right.index)
+          .map((fileName, index) => ({
+            fileName,
+            index,
+            genderOk: genderCompatible(device.gender, genderById.get(fileName) || "") ? 1 : 0,
+            score: device.career ? careerMatchScore(device.career, titleById.get(fileName) || "") : 0,
+          }))
+          .sort((left, right) => right.genderOk - left.genderOk || right.score - left.score || left.index - right.index)
           .map((entry) => entry.fileName)
         : available;
       const mediaOrder = ranked.slice(0, perDevice);
@@ -293,6 +345,7 @@ export function SettingsModal({
       }
       for (const fileName of mediaOrder) assignedThisRun.add(fileName);
       careerMatchCount += mediaOrder.filter((fileName) => careerMatchScore(device.career, titleById.get(fileName) || "") > 0).length;
+      genderMismatchCount += mediaOrder.filter((fileName) => !genderCompatible(device.gender, genderById.get(fileName) || "")).length;
       assignments.push({ serial: device.serial, mediaOrder });
     }
     const unusedFileCount = sourceFiles.length - assignedThisRun.size;
@@ -308,14 +361,14 @@ export function SettingsModal({
           + `กระจายได้ ${assignments.length}/${selectedDevices.length} เครื่อง · งานต่อเครื่อง ${perDevice} งาน\n`
           + `ข้าม ${skippedDeviceCount} เครื่อง · ไฟล์เหลือ ${unusedFileCount} ไฟล์`,
         confirmLabel: "กระจายงาน",
-        onConfirm: () => saveDistribution(assignments, skippedDeviceCount, unusedFileCount, careerMatchCount),
+        onConfirm: () => saveDistribution(assignments, skippedDeviceCount, unusedFileCount, careerMatchCount, genderMismatchCount),
       });
       // distributing stays true until the modal resolves (confirm -> saveDistribution's
       // own finally, cancel -> handled where the modal is rendered) so the button stays
       // disabled instead of silently re-enabling under an open modal.
       return;
     }
-    await saveDistribution(assignments, skippedDeviceCount, unusedFileCount, careerMatchCount);
+    await saveDistribution(assignments, skippedDeviceCount, unusedFileCount, careerMatchCount, genderMismatchCount);
   }
 
   async function saveDistribution(
@@ -323,6 +376,7 @@ export function SettingsModal({
     skippedDeviceCount: number,
     unusedFileCount: number,
     careerMatchCount: number,
+    genderMismatchCount: number,
   ) {
     try {
       let success = 0;
@@ -351,7 +405,10 @@ export function SettingsModal({
       // Says how much of the split actually honoured the device careers, so a device tagged
       // with a career nothing matches is visible rather than silently filled with any clip.
       const careerText = careerMatchCount ? ` | ตรงอาชีพ ${careerMatchCount}/${assignedTotal} คลิป` : "";
-      onLog(failed ? `Settings: กระจายงานสำเร็จ ${success} | พลาด ${failed}` : `Settings: แจกแล้ว ${success} ช่อง${careerText}${skippedText}`);
+      // Surfaced rather than swallowed: a mismatch here means there were not enough clips of
+      // the right gender to fill that device's quota, which the operator needs to know about.
+      const genderText = genderMismatchCount ? ` | เพศไม่ตรง ${genderMismatchCount} คลิป` : "";
+      onLog(failed ? `Settings: กระจายงานสำเร็จ ${success} | พลาด ${failed}` : `Settings: แจกแล้ว ${success} ช่อง${careerText}${genderText}${skippedText}`);
     } finally {
       setDistributing(false);
     }

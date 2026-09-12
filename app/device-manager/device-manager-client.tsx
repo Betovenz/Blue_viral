@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Pencil, PanelsTopLeft, Plug, Plus, RefreshCw, Smartphone, Trash2, X } from "lucide-react";
 import { localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
 import { AppShell } from "../ui";
-import { readDeviceRegistry, writeDeviceRegistry, type DeviceRegistryEntry } from "./device-registry-store";
+import { hydrateDeviceRegistry, readDeviceRegistry, writeDeviceRegistry, type DeviceGender, type DeviceRegistryEntry } from "./device-registry-store";
 import styles from "./device-manager.module.css";
 
 type BridgeDevice = {
@@ -15,6 +15,14 @@ type BridgeDevice = {
   model: string | null;
 };
 type ManagedDevice = BridgeDevice & DeviceRegistryEntry;
+
+// "" first: a device with no gender set accepts a Final video of either gender, which is the
+// safe default for a phone the operator has not classified yet.
+const GENDER_OPTIONS: { value: DeviceGender; label: string }[] = [
+  { value: "", label: "ทั้งสองเพศ" },
+  { value: "male", label: "ชาย" },
+  { value: "female", label: "หญิง" },
+];
 
 const STATE_LABEL: Record<BridgeDevice["state"], string> = {
   device: "พร้อมใช้งาน",
@@ -31,23 +39,19 @@ function displaySerial(device: BridgeDevice) {
   return device.udid || device.serial;
 }
 
-function normalizeAuthorizedOrder(devices: ManagedDevice[]) {
-  const ordered = devices
+// Sorts for display only. The number is whatever the operator typed - it may start anywhere,
+// skip values, and repeat across devices; devices sharing a number keep their scan order, and
+// devices with no number sink to the bottom. This used to RENUMBER every authorized device to
+// 1..N on every scan, which made a typed number like 30 silently snap back to a position index
+// and made two devices sharing a number impossible.
+function sortByOrderNumber(devices: ManagedDevice[]) {
+  return devices
     .map((device, sourceIndex) => ({ device, sourceIndex }))
-    .filter(({ device }) => device.authorized)
     .sort((left, right) => (
       (left.device.orderNumber ?? Number.MAX_SAFE_INTEGER) - (right.device.orderNumber ?? Number.MAX_SAFE_INTEGER)
       || left.sourceIndex - right.sourceIndex
-    ));
-  const orderBySerial = new Map<string, number>();
-  ordered.forEach(({ device }, index) => {
-    const orderNumber = index + 1;
-    orderBySerial.set(device.serial, orderNumber);
-    if (device.orderNumber !== orderNumber) writeDeviceRegistry(device.serial, { orderNumber });
-  });
-  return devices.map((device) => orderBySerial.has(device.serial)
-    ? { ...device, orderNumber: orderBySerial.get(device.serial) || null }
-    : device);
+    ))
+    .map(({ device }) => device);
 }
 
 export default function DeviceManagerClient() {
@@ -65,6 +69,10 @@ export default function DeviceManagerClient() {
   async function refreshDevices() {
     setBridgeStatus("checking");
     try {
+      // The registry lives on the Bridge now, so it has to be in memory before any scanned
+      // device is merged with it - otherwise every phone renders as unconfigured for a frame
+      // and, worse, a save made from that state would write those blanks back.
+      await hydrateDeviceRegistry();
       const res = await localAdbBridgeFetch("/devices", { signal: AbortSignal.timeout(5000) });
       const data: { ok: boolean; devices?: BridgeDevice[]; adbServerPorts?: number[]; error?: string } = await res.json();
       if (!data.ok || !data.devices) {
@@ -73,7 +81,7 @@ export default function DeviceManagerClient() {
       }
       setBridgeStatus("connected");
       setScannedPorts(data.adbServerPorts || []);
-      setDevices(normalizeAuthorizedOrder(data.devices.map((device) => ({ ...device, ...readDeviceRegistry(device.serial) }))));
+      setDevices(data.devices.map((device) => ({ ...device, ...readDeviceRegistry(device.serial) })));
     } catch {
       setBridgeStatus("offline");
     }
@@ -158,25 +166,16 @@ export default function DeviceManagerClient() {
     updateDevice(serial, { authorized: false, shownOnPost: false });
   }
 
-  function moveAuthorizedDevice(serial: string, requestedOrder: number) {
-    setDevices((current) => {
-      const ordered = current.filter((device) => device.authorized)
-        .sort((left, right) => (left.orderNumber || 0) - (right.orderNumber || 0));
-      const currentIndex = ordered.findIndex((device) => device.serial === serial);
-      if (currentIndex === -1) return current;
-      const [moving] = ordered.splice(currentIndex, 1);
-      const targetIndex = Math.max(0, Math.min(ordered.length, Math.trunc(requestedOrder) - 1));
-      ordered.splice(targetIndex, 0, moving);
-      const orderBySerial = new Map(ordered.map((device, index) => [device.serial, index + 1]));
-      for (const [deviceSerial, orderNumber] of orderBySerial) writeDeviceRegistry(deviceSerial, { orderNumber });
-      return current.map((device) => orderBySerial.has(device.serial)
-        ? { ...device, orderNumber: orderBySerial.get(device.serial) || null }
-        : device);
-    });
+  // Writes exactly the number typed, and touches no other device. The previous version treated
+  // the value as a target POSITION and rewrote every other device's number to close the gap,
+  // so numbers could never be sparse or duplicated.
+  function setDeviceOrderNumber(serial: string, requestedOrder: number) {
+    if (!Number.isInteger(requestedOrder) || requestedOrder < 1) return;
+    updateDevice(serial, { orderNumber: requestedOrder });
   }
 
-  const authorizedDevices = devices.filter((device) => device.authorized)
-    .sort((left, right) => (left.orderNumber || 0) - (right.orderNumber || 0));
+
+  const authorizedDevices = sortByOrderNumber(devices.filter((device) => device.authorized));
   const shownCount = authorizedDevices.filter((device) => device.shownOnPost).length;
   // A device leaves this list the moment it is authorized and only comes back if it is removed
   // from the list above - the two sections never show the same phone at once. The header count
@@ -240,7 +239,7 @@ export default function DeviceManagerClient() {
                       key={device.serial}
                       device={device}
                       onChange={(patch) => updateDevice(device.serial, patch)}
-                      onMoveOrder={(orderNumber) => moveAuthorizedDevice(device.serial, orderNumber)}
+                      onMoveOrder={(orderNumber) => setDeviceOrderNumber(device.serial, orderNumber)}
                       onRemove={() => removeAuthorization(device.serial)}
                       onOpenScrcpy={() => void openScrcpy(device.serial)}
                       scrcpyPending={scrcpySerial === device.serial}
@@ -481,6 +480,20 @@ function AuthorizedDeviceCard({ device, onChange, onMoveOrder, onRemove, onOpenS
           </div>
 
           <code className={styles.cardUdid}>{displaySerial(device)}</code>
+
+          <div className={styles.genderRow}>
+            <select
+              className={styles.genderSelect}
+              value={device.gender}
+              aria-label={`เพศของ ${visibleName}`}
+              title="ใช้จับคู่กับเพศของวิดีโอตอนกระจายงาน"
+              onChange={(event) => onChange({ gender: event.target.value as DeviceGender })}
+            >
+              {GENDER_OPTIONS.map((option) => (
+                <option key={option.value || "any"} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+          </div>
 
           <div className={styles.careerRow}>
             {editingCareer ? (

@@ -5,27 +5,81 @@ import path from "node:path";
 export const EXTENSION_PROTOCOL_VERSION = 4;
 export const MAIN_EXTENSION_ROLE = "main";
 export const TIKTOK_EXTENSION_ROLE = "tiktok";
-export const EXPECTED_EXTENSION_VERSION = "0.15.3";
+export const EXPECTED_EXTENSION_VERSION = "0.17.9";
 export const EXPECTED_TIKTOK_EXTENSION_VERSION = "0.1.0";
-export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
+
+// How many PREVIOUS released versions stay connectable alongside the current one.
+export const SUPPORTED_VERSION_DEPTH = 10;
+
+// The oldest version still allowed to connect. Anything from here up to EXPECTED_EXTENSION_VERSION
+// is accepted, so a Chrome that is a few builds behind keeps working instead of going dark the
+// moment the source version is bumped - the exact-match gate this replaces meant every bump
+// silently disconnected any Chrome that had not been reloaded yet.
+//
+// A floor rather than a hand-written list of releases: the stored profiles on this machine alone
+// show 0.15.3, 0.15.4, 0.15.7, 0.15.8, 0.16.0, 0.17.0 and 0.17.9, and a curated list would have
+// locked out every real build nobody remembered to write down. Raise this floor when an old build
+// genuinely stops working - that is the deliberate act of dropping support for it.
+export const MINIMUM_SUPPORTED_EXTENSION_VERSION = "0.15.3";
+export const MINIMUM_SUPPORTED_TIKTOK_EXTENSION_VERSION = "0.1.0";
+
+// Versions observed in the wild, newest first. Documentation only - the floor above is the gate.
+export const EXTENSION_VERSION_HISTORY = Object.freeze([
+  "0.17.9", "0.17.8", "0.17.7", "0.17.6", "0.17.5", "0.17.4", "0.17.3", "0.17.2", "0.17.1", "0.17.0", "0.16.0", "0.15.8", "0.15.7", "0.15.4", "0.15.3",
+]);
+
+// Compares dotted numeric versions. Non-numeric or missing parts read as 0, and a version that
+// cannot be parsed at all sorts below everything so it fails the floor rather than passing it.
+function compareVersions(left, right) {
+  const parse = (value) => String(value || "").trim().split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const a = parse(left);
+  const b = parse(right);
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const diff = (a[index] || 0) - (b[index] || 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+export function versionWithinWindow(version, minimum, current) {
+  const value = String(version || "").trim();
+  if (!/^\d+(?:\.\d+)*$/.test(value)) return false;
+  return compareVersions(value, minimum) >= 0 && compareVersions(value, current) <= 0;
+}
+
+// Capabilities that EVERY version in the support window has carried. A build missing one of
+// these cannot run a job at all, so it stays a hard incompatibility.
+export const BASELINE_FLOW_CAPABILITIES = Object.freeze([
   "ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok",
   "scanTikTokProfile", "publishTikTok",
 ]);
-export const REQUIRED_TIKTOK_CAPABILITIES = Object.freeze([
+// The full current set. Anything here beyond the baseline was added later, so an older but
+// supported build may legitimately not advertise it: those are reported as optionalCapabilities
+// that are absent, and the feature needing one fails when it is used rather than blocking the
+// whole connection. A capability OUTSIDE this list is still an error - that is an unknown build.
+export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
+  ...BASELINE_FLOW_CAPABILITIES, "flowRoomCreate", "flowWebTokens",
+]);
+export const BASELINE_TIKTOK_CAPABILITIES = Object.freeze([
   "ping", "status", "scanTikTokProfile", "publishTikTok",
 ]);
+export const REQUIRED_TIKTOK_CAPABILITIES = BASELINE_TIKTOK_CAPABILITIES;
 
 export function extensionContract(role = MAIN_EXTENSION_ROLE) {
   if (role === TIKTOK_EXTENSION_ROLE) return {
     role,
     version: EXPECTED_TIKTOK_EXTENSION_VERSION,
+    minimumVersion: MINIMUM_SUPPORTED_TIKTOK_EXTENSION_VERSION,
     capabilities: REQUIRED_TIKTOK_CAPABILITIES,
+    baselineCapabilities: BASELINE_TIKTOK_CAPABILITIES,
     label: "Support Extension",
   };
   return {
     role: MAIN_EXTENSION_ROLE,
     version: EXPECTED_EXTENSION_VERSION,
+    minimumVersion: MINIMUM_SUPPORTED_EXTENSION_VERSION,
     capabilities: REQUIRED_FLOW_CAPABILITIES,
+    baselineCapabilities: BASELINE_FLOW_CAPABILITIES,
     label: "Main Extension",
   };
 }
@@ -146,12 +200,19 @@ export function evaluateExtensionHello(hello = {}) {
   const extensionRole = String(hello.extensionRole || MAIN_EXTENSION_ROLE).trim().toLowerCase();
   const knownRole = [MAIN_EXTENSION_ROLE, TIKTOK_EXTENSION_ROLE].includes(extensionRole);
   const contract = extensionContract(extensionRole);
-  const missingCapabilities = contract.capabilities.filter((value) => !capabilities.includes(value));
+  const missingCapabilities = contract.baselineCapabilities.filter((value) => !capabilities.includes(value));
+  // Present in the current contract but not in the baseline, and not advertised: an older
+  // supported build simply predates them. Recorded so the UI can say which newer features this
+  // build cannot do, without failing the connection over it.
+  const missingOptionalCapabilities = contract.capabilities.filter((value) =>
+    !contract.baselineCapabilities.includes(value) && !capabilities.includes(value));
   const unexpectedCapabilities = capabilities.filter((value) => !contract.capabilities.includes(value));
   const errors = [];
   if (!installId) errors.push("missing installId");
   if (!knownRole) errors.push(`unsupported extension role: ${extensionRole || "unknown"}`);
-  if (version !== contract.version) errors.push(`${contract.label} ${version || "unknown"} != ${contract.version}`);
+  if (!versionWithinWindow(version, contract.minimumVersion, contract.version)) {
+    errors.push(`${contract.label} ${version || "unknown"} is outside the supported range ${contract.minimumVersion} - ${contract.version}`);
+  }
   if (protocolVersion !== EXTENSION_PROTOCOL_VERSION) errors.push(`protocol ${protocolVersion || "unknown"} != ${EXTENSION_PROTOCOL_VERSION}`);
   if (malformedCapabilities) errors.push("malformed capabilities");
   if (missingCapabilities.length) errors.push(`missing capabilities: ${missingCapabilities.join(", ")}`);
@@ -164,6 +225,7 @@ export function evaluateExtensionHello(hello = {}) {
     expectedVersion: contract.version,
     version, protocolVersion, capabilities,
     missingCapabilities,
+    missingOptionalCapabilities,
     unexpectedCapabilities,
     duplicateCapabilities,
     malformedCapabilities,

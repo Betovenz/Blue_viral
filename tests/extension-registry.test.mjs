@@ -8,11 +8,16 @@ const root = await mkdtemp(path.join(os.tmpdir(), "blue-viral-extension-registry
 process.env.BLUE_VIRAL_EXTENSION_PROFILES_FILE = path.join(root, "profiles.json");
 
 const {
+  BASELINE_FLOW_CAPABILITIES,
   EXPECTED_EXTENSION_VERSION,
   EXPECTED_TIKTOK_EXTENSION_VERSION,
+  EXTENSION_VERSION_HISTORY,
+  MINIMUM_SUPPORTED_EXTENSION_VERSION,
+  versionWithinWindow,
   REQUIRED_FLOW_CAPABILITIES,
   REQUIRED_TIKTOK_CAPABILITIES,
   extensionCompatibility,
+  extensionContract,
   extensionProfiles,
   extensionProfilesWithLocation,
   markExtensionHeartbeat,
@@ -238,4 +243,63 @@ test("active matching profile wins and stale disconnected profile diagnostics ar
 test.after(async () => {
   delete process.env.BLUE_VIRAL_EXTENSION_PROFILES_FILE;
   await rm(root, { recursive: true, force: true });
+});
+
+test("an older released version inside the window still connects", () => {
+  const older = EXTENSION_VERSION_HISTORY.find((value) => value !== EXPECTED_EXTENSION_VERSION);
+  assert.ok(older, "history must carry at least one previous version to exercise the window");
+  // An older build predates the newest capabilities, so it advertises only the baseline. That
+  // combination is exactly what used to be refused twice over - wrong version AND "missing
+  // capabilities" - and is the case this window exists to admit.
+  const meta = probe({
+    ...baseHello,
+    installId: "install-older-supported",
+    version: older,
+    capabilities: [...BASELINE_FLOW_CAPABILITIES],
+  }, true);
+  assert.equal(meta.version, older);
+  assert.deepEqual(meta.missingCapabilities, []);
+  assert.deepEqual(meta.missingOptionalCapabilities, ["flowRoomCreate", "flowWebTokens"]);
+});
+
+test("every version this machine has actually run is inside the window", () => {
+  for (const version of EXTENSION_VERSION_HISTORY) {
+    assert.ok(
+      versionWithinWindow(version, MINIMUM_SUPPORTED_EXTENSION_VERSION, EXPECTED_EXTENSION_VERSION),
+      `${version} must stay connectable`,
+    );
+  }
+});
+
+test("the window is bounded at both ends", () => {
+  // Below the floor: support was deliberately dropped.
+  assert.equal(versionWithinWindow("0.15.2", MINIMUM_SUPPORTED_EXTENSION_VERSION, EXPECTED_EXTENSION_VERSION), false);
+  // Above the current build: a Chrome newer than the Bridge is a mismatch, not an upgrade.
+  assert.equal(versionWithinWindow("0.18.0", MINIMUM_SUPPORTED_EXTENSION_VERSION, EXPECTED_EXTENSION_VERSION), false);
+  // Junk never passes as a number.
+  for (const bad of ["", "abc", "0.17.9-beta", "latest"]) {
+    assert.equal(versionWithinWindow(bad, MINIMUM_SUPPORTED_EXTENSION_VERSION, EXPECTED_EXTENSION_VERSION), false, bad);
+  }
+});
+
+test("version parts compare numerically, not as text", () => {
+  // "0.9.0" > "0.10.0" under string comparison - the bug this guards against.
+  assert.equal(versionWithinWindow("0.9.0", "0.10.0", "0.17.9"), false);
+  assert.equal(versionWithinWindow("0.16.0", "0.15.3", "0.17.9"), true);
+});
+
+test("an out-of-range version is refused and says so", () => {
+  const meta = probe({ ...baseHello, installId: "install-too-old", version: "0.14.0" }, false);
+  assert.match(meta.compatibilityError, /outside the supported range/);
+});
+
+test("a baseline capability is still required even on a supported older version", () => {
+  const older = EXTENSION_VERSION_HISTORY.find((value) => value !== EXPECTED_EXTENSION_VERSION);
+  const meta = probe({
+    ...baseHello,
+    installId: "install-older-broken",
+    version: older,
+    capabilities: BASELINE_FLOW_CAPABILITIES.filter((value) => value !== "mintCaptcha"),
+  }, false);
+  assert.deepEqual(meta.missingCapabilities, ["mintCaptcha"]);
 });

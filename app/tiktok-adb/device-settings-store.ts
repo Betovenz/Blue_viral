@@ -36,8 +36,8 @@ export type DeviceSettings = {
 // reads and writes, so there is exactly one source of truth for "which files this device
 // will post," not a local copy that could drift from what's actually saved.
 export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = {
-  f1Enabled: true, f1AddCount: 3, f1Repeat: 1, f1Cooldown: 20, f1WarmupFeed: "", f1MinWatch: 15, f1MaxWatch: 30,
-  f2Enabled: true, f2WaitAfterF1: 3, f2AddCount: 3, f2Repeat: 1, f2Cooldown: 10, f2WarmupFeed: "", f2MinWatch: 15, f2MaxWatch: 30,
+  f1Enabled: true, f1AddCount: 30, f1Repeat: 1, f1Cooldown: 20, f1WarmupFeed: 10, f1MinWatch: 15, f1MaxWatch: 30,
+  f2Enabled: true, f2WaitAfterF1: 10, f2AddCount: 30, f2Repeat: 100, f2Cooldown: 20, f2WarmupFeed: 10, f2MinWatch: 15, f2MaxWatch: 30,
   postEnabled: true, randomOn: false, useDefaultHashtagPool: true,
   delayShort: 800, delayMed: 1200, delayLong: 1500,
 };

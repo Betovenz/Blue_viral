@@ -29,6 +29,16 @@ export async function fetchSchedule(deviceId: string): Promise<PostSchedule | nu
   return data.ok ? data.schedule ?? null : null;
 }
 
+// Every device's saved schedule, not just the ones shown on this page. Distribution needs the
+// full picture: a clip parked in some other device's queue is already spoken for, even if that
+// device is not currently selected or even visible here.
+export async function fetchAllSchedules(): Promise<Record<string, PostSchedule>> {
+  const res = await localAdbBridgeFetch("/post-schedules");
+  // The store nests them under "devices" (readSchedules returns { devices: {...} }).
+  const data = await res.json() as { ok?: boolean; devices?: Record<string, PostSchedule> };
+  return data.ok ? data.devices || {} : {};
+}
+
 export async function saveSchedule(deviceId: string, patch: Partial<PostSchedule>): Promise<PostSchedule | null> {
   const res = await localAdbBridgeFetch("/post-schedules", {
     method: "POST",

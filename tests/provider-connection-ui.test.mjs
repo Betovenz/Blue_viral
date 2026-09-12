@@ -75,7 +75,11 @@ test("Pipeline connection contract exposes safe Grok endpoints and interactive c
   assert.match(server, /safeProviderError/);
   assert.match(registry, /connectProvider/);
   assert.match(protocol, /CONNECT_PROVIDER:\s*"connectProvider"/);
-  assert.match(protocol, /expectedExtensionVersion === chrome\.runtime\.getManifest\(\)\.version/);
+  // The Extension still refuses a Bridge whose Extension version it cannot satisfy - it just
+  // checks a range now instead of one exact string, so an older but supported build can connect.
+  assert.match(protocol, /const own = chrome\.runtime\.getManifest\(\)\.version/);
+  assert.match(protocol, /return expectedExtensionVersion === own;/);
+  assert.match(protocol, /compareVersions\(own, minimum\) >= 0 && compareVersions\(own, expectedExtensionVersion\) <= 0/);
   assert.match(client, /health\.extensionVersion === BLUE_VIRAL_EXTENSION_VERSION/);
   assert.match(server, /reusableBridgeAt/);
   assert.match(server, /already running[\s\S]*reusing it/);

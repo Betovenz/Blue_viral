@@ -105,7 +105,10 @@ test("ADB Bridge launches portable scrcpy by absolute path", async () => {
 
   assert.match(bridge, /BLUE_VIRAL_SCRCPY_PATH/);
   assert.match(bridge, /execFileAsync\(SCRCPY_COMMAND, \["--version"\]/);
-  assert.match(bridge, /\[scriptPath, SCRCPY_COMMAND, serial\]/);
+  // The ADB server port is passed through as a fourth argument now, so scrcpy attaches to the
+  // right adb server when several are running side by side.
+  assert.match(bridge, /\[scriptPath, SCRCPY_COMMAND, target\.serial, String\(target\.adbServerPort\)\]/);
+  assert.match(launcherScript, /If WScript\.Arguments\.Count >= 3 Then adbServerPort = WScript\.Arguments\(2\)/);
   assert.match(launcherScript, /WScript\.Arguments\.Count < 2/);
   assert.match(launcherScript, /fileSystem\.GetParentFolderName\(scrcpyPath\)/);
   assert.match(launcherScript, /shell\.Run command, 0, False/);

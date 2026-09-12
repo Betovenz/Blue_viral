@@ -5,6 +5,7 @@ import { pickCareerStoryFormat } from "@/lib/data/career-story-format-library.js
 import { createProject } from "@/lib/data/projects";
 import { enqueueProject } from "@/lib/data/queue";
 import { randomAutoplayCareer } from "@/lib/data/career-library.mjs";
+import { planDeviceCareers } from "@/lib/data/device-career-plan.mjs";
 
 const tones = ["สมจริง เข้มข้น และให้กำลังใจ", "อบอุ่น มีความหวัง และเป็นธรรมชาติ", "ตื่นเต้น กระชับ และเห็นการตัดสินใจชัดเจน"];
 
@@ -31,16 +32,31 @@ export async function POST(request: Request) {
     const requestedMood = typeof payload.cinematicMood === "string" && autoplayMoods.includes(payload.cinematicMood)
       ? payload.cinematicMood
       : "random";
+    // Mirrors requestedMood exactly: "random" (the default) keeps the per-project coin flip,
+    // anything else pins every project in this batch to that gender.
+    const requestedGender = payload.gender === "male" || payload.gender === "female" ? payload.gender : "random";
+    // Careers taken from Device Manager, when Auto Play's "อาชีพจาก Device" switch is on. The
+    // plan is built HERE rather than trusted from the client: the client sends the device list,
+    // the server decides the rounds, so the balancing rule cannot be bypassed by a crafted body.
+    const deviceCareerPlan = planDeviceCareers(
+      Array.isArray(payload.deviceCareers) ? payload.deviceCareers as Array<Record<string, unknown>> : [],
+      count,
+    );
     const validVideoModels = ["abra_r2v_4s", "abra_r2v_6s", "abra_r2v_8s", "abra_r2v_10s", "veo_3_1_r2v_lite_low_priority", "veo_3_1_r2v_lite"];
     const requestedVideoModel = typeof payload.videoModel === "string" && validVideoModels.includes(payload.videoModel)
       ? payload.videoModel as "abra_r2v_4s" | "abra_r2v_6s" | "abra_r2v_8s" | "abra_r2v_10s" | "veo_3_1_r2v_lite_low_priority" | "veo_3_1_r2v_lite"
       : undefined;
     const created: Array<{ project: Awaited<ReturnType<typeof createProject>>; queueItem: Awaited<ReturnType<typeof enqueueProject>> }> = [];
     for (let index = 0; index < count; index += 1) {
-      const career = requestedCareer || randomAutoplayCareer();
+      const fromDevice = deviceCareerPlan[index];
+      const career = fromDevice?.career || requestedCareer || randomAutoplayCareer();
       const cinematicMood = requestedMood === "random" ? sample(autoplayMoods) : requestedMood;
       const storyType = pickCareerStoryFormat(cinematicMood, Math.random);
-      const gender = Math.random() > 0.5 ? "female" : "male";
+      // A device's own gender wins for the project it was dealt to - that is the pairing the
+      // operator set up in Device Manager. A device left on "either" carries no preference, so
+      // the panel's gender choice (or the random coin flip) still decides.
+      const gender = fromDevice?.gender
+        || (requestedGender === "random" ? (Math.random() > 0.5 ? "female" : "male") : requestedGender);
       const project = await createProject({
         title: `${cinematicMood}: ${career}`,
         career,

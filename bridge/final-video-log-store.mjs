@@ -82,6 +82,10 @@ export function recordFinalVideoLog(mediaDir, input = {}) {
     durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : null,
     sceneCount: Number.isInteger(sceneCount) && sceneCount > 0 ? sceneCount : 1,
     videoModel: safeText(input.videoModel, 100) || null,
+    // The gender the clip was written for. Recorded so "กระจายงาน" can pair a clip with a
+    // device tagged for the same gender; "" means unknown and pairs with anything. Records
+    // written before this field existed simply have "" and stay usable.
+    gender: input.gender === "male" || input.gender === "female" ? input.gender : "",
     createdAt: prior.createdAt || safeText(input.createdAt, 80) || stat.birthtime.toISOString(),
     updatedAt: now,
     deletedAt: null,
@@ -214,6 +218,7 @@ export function listFinalVideoLogs(mediaDir, mediaBaseUrl) {
         outputUrl: `${baseUrl}/media/final/${encodeURIComponent(filename)}`,
         durationSeconds: record.durationSeconds ?? null,
         videoModel: record.videoModel ?? null,
+        gender: record.gender === "male" || record.gender === "female" ? record.gender : "",
         sceneCount: record.sceneCount || 1,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,

@@ -33,7 +33,12 @@ test("the production placeholder is bundled and never submitted as Character dat
     read("lib/data/projects.ts"),
     read("lib/data/queue.ts"),
   ]);
-  assert.match(dashboard, /dashboardCharacterPreview/);
+  // The Dashboard renders the character itself now: the reference image when there is one, and a
+  // spinner while the character is still being generated. It no longer routes through
+  // dashboardCharacterPreview (that helper is still unit-tested above but no longer has an app
+  // caller). What must stay true is that the placeholder is never treated as Character DATA.
+  assert.match(dashboard, /function portrait\(project: Project \| undefined/);
+  assert.match(dashboard, /bv-character-loading/);
   assert.doesNotMatch(`${characters}\n${projects}\n${queue}`, /character-generation-pending\.png/);
 });
 
@@ -50,7 +55,10 @@ test("shared modal provides centered accessible keyboard and focus behavior", as
   assert.match(modal, /event\.target === event\.currentTarget/);
   assert.match(css, /position:fixed;inset:0/);
   assert.match(css, /place-items:center/);
-  assert.match(css, /@media\(max-width:640px\)/);
+  // Sized fluidly rather than at a breakpoint - the card tracks the viewport on every width, so
+  // there is no max-width:640px block to assert any more.
+  assert.match(css, /\.bv-modal-card\{width:min\(520px,calc\(100% - 36px\)\)/);
+  assert.match(css, /max-height:calc\(100% - 36px\);overflow:auto/);
 });
 
 test("Final video play buttons open a native controlled modal and cleanup playback", async () => {
@@ -78,7 +86,12 @@ test("Dashboard Results and Characters use one guarded custom delete confirmatio
   ]);
   const scoped = `${dashboard}\n${results}\n${characters}`;
   assert.doesNotMatch(scoped, /window\.(?:confirm|alert|prompt)|\b(?:confirm|alert|prompt)\s*\(/);
-  assert.equal((scoped.match(/<ConfirmDeleteModal/g) || []).length, 3);
+  // Every destructive action on these three pages goes through the shared guarded modal. The
+  // count grows as pages gain delete actions, so assert that each page uses it rather than
+  // pinning a total that has to be edited every time one is added.
+  for (const [name, page] of [["dashboard", dashboard], ["results", results], ["characters", characters]]) {
+    assert.ok((page.match(/<ConfirmDeleteModal/g) || []).length >= 1, `${name} must use ConfirmDeleteModal`);
+  }
   assert.match(modal, /confirmGuardRef\.current/);
   assert.match(modal, /disabled=\{pending\}/);
   assert.match(modal, /role="alert"/);

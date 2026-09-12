@@ -8,8 +8,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-test("parallel Flow runners serialize shared-tab captcha commands per Extension profile", async () => {
-  assert.deepEqual(SERIAL_FLOW_EXTENSION_ACTIONS, ["ensureFlowTab", "mintCaptcha", "refreshCaptcha"]);
+test("only the navigating captcha command is serialized per Extension profile", async () => {
+  // refreshCaptcha NAVIGATES the shared Flow tab, so two at once would corrupt its state.
+  assert.deepEqual(SERIAL_FLOW_EXTENSION_ACTIONS, ["refreshCaptcha"]);
   const firstDone = deferred();
   const started = [];
   const dispatch = async (_action, data) => {
@@ -18,13 +19,34 @@ test("parallel Flow runners serialize shared-tab captcha commands per Extension 
     return { ok: true, id: data.id };
   };
   const command = createSerializedFlowExtensionCommand(dispatch);
-  const first = command("mintCaptcha", { id: 1 }, 1_000, "profile-a");
-  const second = command("mintCaptcha", { id: 2 }, 1_000, "profile-a");
+  const first = command("refreshCaptcha", { id: 1 }, 1_000, "profile-a");
+  const second = command("refreshCaptcha", { id: 2 }, 1_000, "profile-a");
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(started, [1]);
   firstDone.resolve();
   assert.deepEqual(await Promise.all([first, second]), [{ ok: true, id: 1 }, { ok: true, id: 2 }]);
   assert.deepEqual(started, [1, 2]);
+});
+
+test("minting and tab checks run in parallel across Flow runners", async () => {
+  // This is the throughput fix: these two used to hold the same lock, so N concurrent
+  // generations paid N x (tab work + mint) in series before any of them could submit.
+  const gate = deferred();
+  const started = [];
+  const command = createSerializedFlowExtensionCommand(async (_action, data) => {
+    started.push(data.id);
+    await gate.promise;
+    return data.id;
+  });
+  const jobs = [
+    command("ensureFlowTab", { id: 1 }, 1_000, "profile-a"),
+    command("mintCaptcha", { id: 2 }, 1_000, "profile-a"),
+    command("mintCaptcha", { id: 3 }, 1_000, "profile-a"),
+  ];
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(started, [1, 2, 3], "all three must be in flight together");
+  gate.resolve();
+  assert.deepEqual(await Promise.all(jobs), [1, 2, 3]);
 });
 
 test("an aborted waiter does not break serialization for the next Flow runner", async () => {
@@ -36,9 +58,9 @@ test("an aborted waiter does not break serialization for the next Flow runner", 
     return data.id;
   });
   const controller = new AbortController();
-  const first = command("ensureFlowTab", { id: 1 }, 1_000, "profile-a");
-  const cancelled = command("ensureFlowTab", { id: 2 }, 1_000, "profile-a", { signal: controller.signal });
-  const third = command("ensureFlowTab", { id: 3 }, 1_000, "profile-a");
+  const first = command("refreshCaptcha", { id: 1 }, 1_000, "profile-a");
+  const cancelled = command("refreshCaptcha", { id: 2 }, 1_000, "profile-a", { signal: controller.signal });
+  const third = command("refreshCaptcha", { id: 3 }, 1_000, "profile-a");
   controller.abort();
   await assert.rejects(cancelled, /Queue runner stopped/);
   await new Promise((resolve) => setImmediate(resolve));

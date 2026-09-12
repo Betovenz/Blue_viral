@@ -21,8 +21,17 @@ const STORYBOARD_GENERATION_ATTEMPTS = 3;
 // accepted-but-unresubmittable checkpoint — a brand-new Flow project ("room") is opened and
 // the last successfully-generated artifact (character or storyboard image) is re-uploaded into
 // it via uploadFlowReference, so generation can continue instead of failing the whole run. If
-// there is no cap on how many fallback rooms a step can open — it keeps opening new rooms
-// and retrying for as long as the run itself is alive (only an abort actually stops it).
+// a step may open up to MAX_FLOW_ROOMS_PER_STEP fallback rooms, after which it fails with
+// FLOW_ROOM_LIMIT_REACHED instead of retrying for as long as the run stays alive.
+// How many fresh Flow rooms one step may open before it gives up. Opening a new room is the
+// recovery that actually works when a room goes bad, but it was previously uncapped: a step
+// that could never succeed (a permanently rejected prompt, an account out of credit) would
+// open rooms forever and the run would only ever end by being stopped by hand.
+//
+// 10, lowered from 30 by request. Each room also costs a 4-8s creation gap on top of its ten
+// in-room attempts, so 30 let one hopeless step run for a very long time before admitting it;
+// a step that has failed in ten separate rooms is not going to succeed in an eleventh.
+const MAX_FLOW_ROOMS_PER_STEP = 10;
 const STEP_RETRY_DELAY_MS = 2_000;
 const STORYBOARD_RETRY_DELAY_MS = 1_500;
 // The owner-approved reference implementation (AutoGT Pro, C:\Users\Blue\Documents\AutoGT Pro
@@ -207,7 +216,7 @@ async function openNewFlowRoom(context, plan, stepKey, previousFlowProjectId) {
 }
 
 // Runs one generation step with automatic resilience: retries in place (same Flow room) up
-// to MAX_RETRIES_PER_STEP times, then opens a new room (no limit on how many) and re-uploads
+// to MAX_RETRIES_PER_STEP times, then opens a new room (up to MAX_FLOW_ROOMS_PER_STEP) and re-uploads
 // the given upstream artifact into it so the step can continue from there instead of failing
 // the whole run. This sits *above* generateStoryboardMedia's own narrower
 // no-result retry and generateFlowMedia's inline captcha/session recovery — it only engages
@@ -222,6 +231,7 @@ async function openNewFlowRoom(context, plan, stepKey, previousFlowProjectId) {
 //   first attempt (the caller already has the original mediaId in its own closure then).
 async function runStepWithAutoRecovery(context, plan, roomRef, stepKey, carryForward, attempt) {
   let attemptsInRoom = 0;
+  let roomsOpened = 0;
   let freshMediaId = null;
   for (;;) {
     try {
@@ -239,8 +249,18 @@ async function runStepWithAutoRecovery(context, plan, roomRef, stepKey, carryFor
         await waitForAppEventRetry(context.signal, STEP_RETRY_DELAY_MS * attemptsInRoom);
         continue;
       }
+      // Room budget exhausted: surface the failure the last attempt actually produced rather
+      // than a generic "gave up", so the queue item shows why it could not be recovered.
+      if (roomsOpened >= MAX_FLOW_ROOMS_PER_STEP) {
+        console.log(`[project-runner] queueItemId=${context.queueItemId} step=${stepKey} opened ${roomsOpened}/${MAX_FLOW_ROOMS_PER_STEP} Flow rooms without success — giving up`);
+        const exhausted = new Error(`Flow room limit reached (${MAX_FLOW_ROOMS_PER_STEP}/${MAX_FLOW_ROOMS_PER_STEP}) for step ${stepKey}: ${cleanError(error)}`);
+        exhausted.code = "FLOW_ROOM_LIMIT_REACHED";
+        exhausted.cause = error;
+        throw exhausted;
+      }
       const previousRoomId = roomRef.id;
       roomRef.id = await openNewFlowRoom(context, plan, stepKey, previousRoomId);
+      roomsOpened += 1;
       if (carryForward?.url) {
         const uploaded = await uploadFlowReference({ projectId: roomRef.id, referenceImage: carryForward.url }, context);
         freshMediaId = uploaded.mediaId;
@@ -451,6 +471,7 @@ async function runGrokPlan(context, plan) {
     durationSeconds: actualDuration,
     sceneCount: clips.length,
     videoModel: "grok_imagine_10s",
+    gender: plan.gender,
   });
   await event(context, {
     type: "queue.completed",
@@ -824,6 +845,7 @@ async function run(context) {
       durationSeconds: actualAggregateDuration,
       sceneCount: clips.length,
       videoModel: videoConfig.videoModel,
+      gender: plan.gender,
     });
     await event(context, {
       type: "queue.completed", sceneCount: clips.length, durationSeconds: actualAggregateDuration,

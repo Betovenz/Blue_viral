@@ -44,7 +44,10 @@ test("Results API and card expose resolved model and actual duration", async () 
   ]);
   assert.match(dataSource, /q\.snapshot_json AS queueSnapshotJson/);
   assert.match(dataSource, /p\.video_model AS projectVideoModel/);
-  assert.match(dataSource, /return \{ \.\.\.publicRow, \.\.\.settings, durationSeconds, sceneCount, metadata \}/);
+  // gender joined the row so distribution can pair a clip with a device tagged for the same
+  // gender; the point this pins is unchanged - the row is still assembled from publicRow plus
+  // the resolved settings, not hand-picked field by field.
+  assert.match(dataSource, /return \{ \.\.\.publicRow, \.\.\.settings, gender, durationSeconds, sceneCount, metadata \}/);
   assert.match(dataSource, /selectTopLevelResults\(serialized\)/);
   assert.match(dataSource, /metadata\.actualDurationSeconds/);
   assert.match(clientSource, /resultVideoModelLabel\(item\.videoModel, item\.provider\)/);

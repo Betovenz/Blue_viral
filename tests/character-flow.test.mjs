@@ -812,7 +812,11 @@ test("extension Flow auth is cookie-source-of-truth with exact capture action an
   assert.ok(manifest.host_permissions.includes("https://labs.google/*"));
   assert.ok(manifest.host_permissions.includes("https://*.google.com/*"));
   assert.match(protocol, /HARVEST_LABS:\s*"harvestLabs"/);
-  assert.match(background, /chrome\.cookies\.getAll\(\{ domain: "labs\.google" \}\)/);
+  // Flow moved to flow.google.com, so the session cookie can be set on either host and both
+  // are read. What this pins is unchanged: cookies are still the source of truth.
+  assert.match(background, /FLOW_COOKIE_DOMAINS = \["labs\.google", "flow\.google\.com"\]/);
+  assert.match(background, /chrome\.cookies\.getAll\(\{ domain \}\)/);
+  assert.ok(JSON.parse(manifestText).host_permissions.includes("https://flow.google.com/*"));
   assert.match(background, /GOOGLE_SSO_COOKIES/);
   assert.match(background, /source:\s*"cookies"/);
   assert.doesNotMatch(background, /console\.(?:log|debug|info|warn|error)\([^)]*(?:cookie|token)/i);

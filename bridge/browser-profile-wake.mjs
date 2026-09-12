@@ -4,7 +4,9 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 
-const FLOW_URL = "https://labs.google/fx/tools/flow";
+// Flow's own domain. Waking on labs.google only redirects here, and the extra hop left the
+// tab briefly on a URL the Extension's Flow-tab matcher did not recognise.
+const FLOW_URL = "https://flow.google.com/";
 const GROK_URL = "https://grok.com/imagine";
 const TIKTOK_URL = "https://www.tiktok.com/";
 const TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload";

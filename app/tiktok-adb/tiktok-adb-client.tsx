@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "../ui";
 import { ConfirmModal } from "../shared-modals";
-import { readDeviceRegistry } from "../device-manager/device-registry-store";
+import { hydrateDeviceRegistry, readDeviceRegistry } from "../device-manager/device-registry-store";
 import { localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
 import { DeviceMultiPickerModal } from "./device-picker-modal";
 import { SettingsModal } from "./settings-modal";
@@ -91,7 +91,7 @@ const DEFAULT_POST_COMMENT_LINES = [
 type BridgeDevice = { serial: string; state: "device" | "unauthorized" | "offline"; model: string | null };
 // career comes from the Device Manager registry and decides which clips this device is
 // given when work is distributed.
-type DeviceRow = BridgeDevice & { selected: boolean; career: string };
+type DeviceRow = BridgeDevice & { selected: boolean; career: string; gender: string };
 // Port of BKode_tiktok_ADB's schedule row model: a schedule entry is only date+time. Which
 // video and which device post at that time are NOT per-row choices — they come from the
 // page's own device selection (currentDeviceSerial) and the Settings modal's media order
@@ -674,6 +674,9 @@ export default function TikTokAdbClient() {
         return;
       }
       setBridgeStatus("connected");
+      // shownOnPost / orderNumber / nickname all come from the Bridge-side registry, so it has to
+      // be loaded before the filter below - an empty cache would hide every authorized device.
+      await hydrateDeviceRegistry();
       // Device Manager's shownOnPost flag decides which live-scanned devices actually appear
       // here at all; its nickname (if set) overrides the raw ADB model string for display.
       const visible = data.devices
@@ -689,6 +692,7 @@ export default function TikTokAdbClient() {
             ...d,
             model: registry.nickname || d.model,
             career: registry.career,
+            gender: registry.gender,
             selected: prev.find((p) => p.serial === d.serial)?.selected ?? false,
           };
         })
@@ -1019,7 +1023,7 @@ export default function TikTokAdbClient() {
       deviceLabel={settingsDeviceLabel}
       hasSelectedDevice={hasSelectedDevice}
       currentDeviceSerial={currentDeviceSerial}
-      selectedDevices={selectedDevices.map((device) => ({ serial: device.serial, label: device.model || device.serial, career: device.career }))}
+      selectedDevices={selectedDevices.map((device) => ({ serial: device.serial, label: device.model || device.serial, career: device.career, gender: device.gender }))}
       onLog={pushLog}
       onOpenDevicePicker={() => setSettingsDevicePickerOpen(true)}
     />

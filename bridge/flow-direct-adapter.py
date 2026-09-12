@@ -13,6 +13,23 @@ from pathlib import Path
 
 FLOW_MEDIA_ROOT = Path(os.environ.get("BLUE_VIRAL_FLOW_REFERENCE_ROOT", r"C:\Users\Blue\Documents\AutoGT Pro"))
 REF_BRIDGE = FLOW_MEDIA_ROOT / "lib" / "media-core" / "flow_backend_bridge.py"
+
+# What Flow should do when a video renders but its AUDIO track fails to generate.
+#
+# BLOCK_SILENCED_VIDEOS (the default kept here) tells Flow to fail the whole generation, which is
+# what produces "สร้างเสียงไม่สำเร็จ / Audio generation failed" - Flow states it does not bill for
+# it. Flow's own UI offers the other side of this switch ("show videos with sound off"), and the
+# merge step downstream already synthesises silence for a clip with no audio stream
+# (see anullsrc in bridge/flow-engine.mjs), so a silent clip would flow through fine.
+#
+# The exact enum for that alternative is NOT documented in anything available here, and guessing
+# an invalid enum would make every video request fail. So this stays overridable rather than
+# changed: set BLUE_VIRAL_FLOW_AUDIO_FAILURE_PREFERENCE once the real value has been observed in a
+# capture of Flow's own request with that setting turned on.
+AUDIO_FAILURE_PREFERENCE = (
+    os.environ.get("BLUE_VIRAL_FLOW_AUDIO_FAILURE_PREFERENCE", "").strip()
+    or "BLOCK_SILENCED_VIDEOS"
+)
 BANANA_2_IMAGE_MODEL = "NARWHAL"
 ABRA_REFERENCE_VIDEO_MODEL = "abra_r2v_10s"
 ABRA_VIDEO_MODEL_DURATIONS = {
@@ -251,7 +268,7 @@ async def start_abra_reference_video(reference, payload, options):
     body = {
         "mediaGenerationContext": {
             "batchId": batch_id,
-            "audioFailurePreference": "BLOCK_SILENCED_VIDEOS",
+            "audioFailurePreference": AUDIO_FAILURE_PREFERENCE,
         },
         "clientContext": context,
         "requests": [request],

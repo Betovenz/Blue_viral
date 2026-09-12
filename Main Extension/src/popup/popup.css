@@ -102,7 +102,17 @@ button {
   font-size: 11px;
 }
 
-#reconnect { width: 100%; padding: 9px 12px; background: #1768d3; }
+#reconnect, #closeFlowTabs { width: 100%; padding: 9px 12px; background: #1768d3; }
+#closeFlowTabs { margin-top: 8px; }
 button:hover { filter: brightness(1.12); }
 button:disabled { cursor: wait; opacity: 0.65; }
 .note { line-height: 1.45; margin: 12px 2px 0; }
+
+
+.tab-result {
+  margin: 6px 0 0;
+  min-height: 1em;
+  font-size: 11px;
+  opacity: 0.75;
+  text-align: center;
+}

@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "../ui";
 import { localBridgeFetch } from "../../lib/client/local-bridge";
-import { readDeviceRegistry } from "../device-manager/device-registry-store";
+import { hydrateDeviceRegistry, readDeviceRegistry } from "../device-manager/device-registry-store";
 import styles from "./history.module.css";
 
 const ADB_BRIDGE_URL = "http://127.0.0.1:23480";
@@ -100,6 +100,9 @@ export default function HistoryClient() {
     } catch { /* server-hosted — real outage */ }
 
     // TikTok ADB — from the ADB bridge's own post-history JSON store.
+    // Nicknames come from the Bridge-side device registry; without this the rows would fall back
+    // to raw ADB serials.
+    await hydrateDeviceRegistry();
     try {
       const res = await fetch(`${ADB_BRIDGE_URL}/post-history`, { signal: AbortSignal.timeout(4_000) });
       const payload = await res.json() as { ok?: boolean; events?: {

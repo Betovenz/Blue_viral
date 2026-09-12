@@ -12,8 +12,17 @@ import {
 
 const PROVIDERS = Object.freeze({
   [PROVIDER.GOOGLE_FLOW]: {
-    url: "https://labs.google/fx/tools/flow",
-    patterns: ["https://labs.google/*"],
+    // Flow moved to its own domain; labs.google/fx/tools/flow only redirects here now. Opening
+    // the destination directly avoids a redirect hop that briefly leaves the tab on a URL the
+    // matchers below would have to special-case.
+    url: "https://flow.google.com/",
+    // Signed-in Flow redirects labs.google/fx/tools/flow -> flow.google.com, and grecaptcha
+    // enterprise is loaded on THAT page (confirmed in a HAR of a real session: the
+    // /recaptcha/enterprise/reload calls carry this site key and the IMAGE_GENERATION /
+    // VIDEO_GENERATION actions). Matching only labs.google meant the real Flow tab was
+    // invisible here, so minting ran against a page with no grecaptcha and failed with
+    // "grecaptcha.enterprise not ready", while a fresh labs.google tab was opened every time.
+    patterns: ["https://labs.google/*", "https://flow.google.com/*"],
   },
   [PROVIDER.GROK]: {
     url: "https://grok.com/imagine",
@@ -31,6 +40,7 @@ const POPUP_STATUS = "blueviral.popup.status";
 const POPUP_RECONNECT = "blueviral.popup.reconnect";
 const POPUP_OPEN_PROVIDER = "blueviral.popup.openProvider";
 const POPUP_CONNECT_FLOW = "blueviral.popup.connectFlow";
+const POPUP_CLOSE_STALE_FLOW_TABS = "blueviral.popup.closeStaleFlowTabs";
 const ALARM_NAME = "blueviral.bridge.keepalive";
 const AUTO_CAPTURE_DEBOUNCE_MS = 1_500;
 
@@ -218,10 +228,34 @@ async function handleInbound(rawMessage) {
 
   if (action === ACTION.ENSURE_FLOW_TAB) {
     try {
-      const result = await ensureCharacterFlowTab();
+      const result = await ensureCharacterFlowTab({ projectId: message.data?.projectId || "" });
       await sendCommandResult(message, { action, ok: true, ...result });
     } catch (error) {
       sendError(message.jobId, error instanceof Error ? error.message : "Flow tab could not be opened");
+    }
+    return;
+  }
+
+  // Mode A: the Extension does the whole batchexecute itself.
+  if (action === ACTION.FLOW_ROOM_CREATE) {
+    try {
+      const { tabId, result } = await runInFlowPage(createFlowRoomInPage, [String(message.data?.title || "Blue Viral")]);
+      if (!result?.ok) throw new Error(result?.error || "room create failed");
+      await sendCommandResult(message, { action, ok: true, mode: "A", tabId, projectId: result.projectId, title: result.title });
+    } catch (error) {
+      sendError(message.jobId, error instanceof Error ? error.message : "Flow room could not be created");
+    }
+    return;
+  }
+
+  // Mode B: the Extension only hands the page's tokens to the Bridge, which then calls Flow.
+  if (action === ACTION.FLOW_WEB_TOKENS) {
+    try {
+      const { tabId, result } = await runInFlowPage(readFlowWebTokensInPage);
+      if (!result?.at || !result?.bl) throw new Error(`page tokens missing (url=${result?.url || "?"})`);
+      await sendCommandResult(message, { action, ok: true, mode: "B", tabId, ...result });
+    } catch (error) {
+      sendError(message.jobId, error instanceof Error ? error.message : "Flow page tokens could not be read");
     }
     return;
   }
@@ -238,7 +272,7 @@ async function handleInbound(rawMessage) {
 
   if (action === ACTION.REFRESH_CAPTCHA) {
     try {
-      const result = await refreshCharacterCaptcha();
+      const result = await refreshCharacterCaptcha(message.data?.projectId || "");
       await sendCommandResult(message, { action, ok: true, ...result });
     } catch (error) {
       sendError(message.jobId, error instanceof Error ? error.message : "Flow reCAPTCHA context could not be refreshed");
@@ -250,8 +284,13 @@ async function handleInbound(rawMessage) {
     try {
       const result = await captureFlowSession();
       await sendCommandResult(message, { action, labsTabOpened: true, ...result });
-    } catch {
-      sendError(message.jobId, "Google Labs session could not be harvested");
+    } catch (error) {
+      // Surface the real reason. This used to swallow the error and always report the same
+      // sentence, which made a tab that simply had not finished loading indistinguishable from a
+      // genuinely signed-out session - the Extension's own status said "signed_in" at the same
+      // moment this said the session could not be harvested, and nothing said why.
+      const detail = error instanceof Error ? error.message : String(error);
+      sendError(message.jobId, `Google Labs session could not be harvested: ${detail}`);
     }
     return;
   }
@@ -378,6 +417,7 @@ async function queryProviderTabs(provider) {
   return chrome.tabs.query({ url: PROVIDERS[provider].patterns });
 }
 
+const FLOW_COOKIE_DOMAINS = ["labs.google", "flow.google.com"];
 const LABS_SESSION_COOKIE = /^(?:(?:__Secure-|__Host-)?(?:next-auth|authjs)\.session-token)(?:\.\d+)?$/;
 const GOOGLE_SSO_COOKIES = new Set([
   "SID", "HSID", "SSID", "APISID", "SAPISID", "LSID",
@@ -401,7 +441,10 @@ function capturedCookie(cookie) {
 }
 
 async function labsSessionCookies() {
-  const rows = await chrome.cookies.getAll({ domain: "labs.google" });
+  const perDomain = await Promise.all(
+    FLOW_COOKIE_DOMAINS.map((domain) => chrome.cookies.getAll({ domain }).catch(() => [])),
+  );
+  const rows = perDomain.flat();
   return rows
     .filter((cookie) => LABS_SESSION_COOKIE.test(cookie.name) && cookie.value)
     .map(capturedCookie);
@@ -832,14 +875,49 @@ const FLOW_TAB_WARMUP_PROFILES = { blueviral: 0, bkode: 15_000 };
 const FLOW_TAB_WARMUP_PROFILE = "bkode";
 const FLOW_TAB_WARMUP_MS = FLOW_TAB_WARMUP_PROFILES[FLOW_TAB_WARMUP_PROFILE];
 
+// A Flow reload has to re-run the app boot and its lazy grecaptcha fetch, which is a lot slower
+// than the 20s default used for a plain navigation - and overrunning this wait just means minting
+// against a half-loaded page, which is the failure being fixed.
+const FLOW_TAB_RELOAD_WAIT_MS = 45_000;
+
+// One definition of "this is a Flow tab", used by discovery, reuse and cleanup alike, so the
+// finder and the closer can never disagree about what counts.
+function isFlowTabUrl(url) {
+  const value = String(url || "");
+  if (value.includes("accounts.google.com")) return false;
+  return value.includes("labs.google/fx") || value.startsWith("https://flow.google.com/");
+}
+
+// flow.google.com/about is the PUBLIC MARKETING page, not the app. Google sends a request there
+// whenever it does not consider the visit signed in, and that page loads no grecaptcha at all -
+// verified live: zero recaptcha scripts, zero iframes. Minting on it can never succeed, so it
+// must not be treated as a usable Flow tab: it gets navigated back to the app instead.
+function isFlowMarketingUrl(url) {
+  try {
+    const parsed = new URL(String(url || ""));
+    return parsed.hostname === "flow.google.com" && parsed.pathname.startsWith("/about");
+  } catch {
+    return false;
+  }
+}
+
+// Sends a stranded tab back to the app and waits for it to land there.
+async function returnFlowTabToApp(tabId) {
+  await chrome.tabs.update(tabId, { url: PROVIDERS[PROVIDER.GOOGLE_FLOW].url });
+  try {
+    await waitForTabComplete(tabId, 30_000);
+  } catch {
+    // Slow load - the caller's own grecaptcha wait still gets its chance.
+  }
+}
+
 async function findCharacterFlowTab() {
   const tabs = await chrome.tabs.query({});
   return tabs
     .filter((tab) =>
       Number.isInteger(tab.id)
       && typeof tab.url === "string"
-      && tab.url.includes("labs.google/fx")
-      && !tab.url.includes("accounts.google.com"))
+      && isFlowTabUrl(tab.url))
     .sort((left, right) => {
       const leftFlow = left.url.includes("/tools/flow") ? 1 : 0;
       const rightFlow = right.url.includes("/tools/flow") ? 1 : 0;
@@ -848,29 +926,135 @@ async function findCharacterFlowTab() {
     })[0] || null;
 }
 
-// The Bridge's browser-profile wake recovery opens a fresh Flow tab by URL
-// every time the Extension's socket has to reconnect, and that tab is never
-// auto-closed since the session must stay alive. Left unchecked this piles up
-// one orphaned labs.google tab per reconnect. Collapse back down to the one
-// tab we're actually keeping so only a single Flow tab/window survives.
-async function closeStaleFlowTabs(keepTabId) {
-  const tabs = await chrome.tabs.query({});
-  const stale = tabs.filter((tab) =>
-    Number.isInteger(tab.id)
-    && tab.id !== keepTabId
-    && typeof tab.url === "string"
-    && tab.url.includes("labs.google/fx")
-    && !tab.url.includes("accounts.google.com"));
-  await Promise.all(stale.map((tab) => chrome.tabs.remove(tab.id).catch(() => {})));
+// Flow tabs are deliberately LEFT OPEN. An earlier version closed every Flow tab but one on each
+// ensureCharacterFlowTab call; that is off by request - the Extension parks its own tab on the room
+// it needs and no longer touches the others, so a Flow tab opened by hand stays open.
+//
+// Trade-off accepted: a Bridge profile wake opens a Flow tab per recovery and nothing collapses
+// those any more, so several Flow tabs can accumulate over a long run and need closing by hand.
+
+// grecaptcha enterprise is NOT on the Flow home page. It is loaded by the page that actually has
+// the generation UI - a project room - so minting against https://flow.google.com/ failed with
+// "grecaptcha.enterprise not ready" no matter how many times the tab was reloaded (measured: two
+// full mint attempts, ~2 minutes including a reload, both refused on the home page). This is also
+// why refreshing Flow by hand appeared to fix a stalled run: the tab being looked at was a project
+// page, not the home page.
+//
+// So every caller that is about to mint passes the projectId it is generating into, and the tab is
+// parked on that room first.
+const FLOW_PROJECT_URL_PREFIX = "https://flow.google.com/project/";
+const FLOW_PROJECT_ID = /^[A-Za-z0-9-]{8,64}$/;
+
+function flowProjectUrl(projectId) {
+  const value = String(projectId || "").trim();
+  return FLOW_PROJECT_ID.test(value) ? `${FLOW_PROJECT_URL_PREFIX}${value}` : "";
 }
 
-async function ensureCharacterFlowTab({ active = false } = {}) {
+function isOnFlowProject(url, projectId) {
+  const wanted = flowProjectUrl(projectId);
+  if (!wanted) return false;
+  const value = String(url || "");
+  return value === wanted || value.startsWith(`${wanted}/`) || value.startsWith(`${wanted}?`) || value.startsWith(`${wanted}#`);
+}
+
+// ANY room will do. A reCAPTCHA Enterprise token is bound to the site key, the action and the
+// domain - not to the room in the URL - so a token minted while sitting on one project's page is
+// valid for a generation submitted into a different project.
+function isOnAnyFlowProject(url) {
+  return String(url || "").startsWith(FLOW_PROJECT_URL_PREFIX);
+}
+
+// Parks an already-resolved Flow tab on the room the caller is generating into. No-op when no
+// usable projectId was passed, so every existing call site keeps its old behaviour.
+async function parkFlowTabOnProject(tabId, projectId) {
+  const wanted = flowProjectUrl(projectId);
+  if (!wanted) return false;
+  let current = null;
+  try {
+    current = await chrome.tabs.get(tabId);
+  } catch {
+    return false;
+  }
+  if (isOnFlowProject(current?.url, projectId)) return false;
+  // Already parked on SOME room: leave it there. Navigating to this job's own room instead cost
+  // the whole fleet its throughput - ensureFlowTab/mintCaptcha are serialized globally per
+  // profile (see bridge/flow-extension-command-queue.mjs), so with many jobs running at once the
+  // one shared Flow tab thrashed between rooms and paid a full navigation plus the tab warm-up on
+  // every single generation. Measured with 19 concurrent jobs: progress collapsed to roughly one
+  // step per minute across the ENTIRE queue, and nine jobs had not moved at all in 13 minutes.
+  if (isOnAnyFlowProject(current?.url)) return false;
+  await chrome.tabs.update(tabId, { url: wanted });
+  await waitForTabReloadComplete(tabId, FLOW_TAB_RELOAD_WAIT_MS);
+  await wait(FLOW_TAB_WARMUP_MS);
+  return true;
+}
+
+// A Flow tab that is still IN the tab strip is not necessarily still RUNNING. Chrome's memory
+// saver discards inactive tabs, and a renderer can crash on its own; in both cases the tab keeps
+// its id and its URL, so chrome.tabs.get and every isFlowTabUrl check here happily report "this
+// is a good Flow tab" while the page behind it is gone - no app, no session, no grecaptcha.
+// Scripts injected into that shell mint nothing, so a run stalled and stayed stalled until the
+// tab was clicked by hand (clicking is what makes Chrome reload a discarded tab). Detect the
+// dead page and reload it here so nobody has to notice and refresh Flow themselves.
+//
+// Two signals, because neither alone covers both cases: the discarded/frozen flags catch memory
+// saver, and an injection probe catches a crashed or blanked renderer that still flies the right
+// URL. Returns true when the tab was actually revived.
+async function reviveFlowTabIfNeeded(tabId) {
+  let tab = null;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return false; // Gone entirely - the caller's discovery/create path handles that.
+  }
+  let dead = tab.discarded === true || tab.frozen === true;
+  if (!dead) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: () => document.readyState,
+      });
+      const state = results?.[0]?.result;
+      dead = state !== "interactive" && state !== "complete";
+    } catch {
+      dead = true; // Cannot even inject - treat as dead rather than mint against it.
+    }
+  }
+  if (!dead) return false;
+
+  await chrome.tabs.reload(tabId, { bypassCache: true }).catch(() => {});
+  await waitForTabReloadComplete(tabId, FLOW_TAB_RELOAD_WAIT_MS);
+  await wait(FLOW_TAB_WARMUP_MS);
+  return true;
+}
+
+// Collapses the browser down to ONE Flow tab: the most recently used one survives, every other
+// labs.google / flow.google.com tab is closed. Driven from the popup button so it can be proven by
+// hand that the Extension really can close tabs, and reusable by anything that wants to tidy up.
+//
+// "Most recently used" beats "the one we opened": the operator's own tab is the one they are
+// looking at, and a Bridge profile wake can leave several behind that were never interacted with.
+// characterFlowTabId is re-pointed at the survivor so the next mint reuses it instead of the tab
+// that just disappeared.
+async function collapseFlowTabsToNewest() {
+  const tabs = (await chrome.tabs.query({}))
+    .filter((tab) => Number.isInteger(tab.id) && typeof tab.url === "string" && isFlowTabUrl(tab.url));
+  if (tabs.length === 0) return { found: 0, closed: 0, keptTabId: null };
+  const [keep, ...stale] = [...tabs].sort((left, right) => Number(right.lastAccessed || 0) - Number(left.lastAccessed || 0));
+  const results = await Promise.all(stale.map((tab) => chrome.tabs.remove(tab.id).then(() => true).catch(() => false)));
+  characterFlowTabId = keep.id;
+  return { found: tabs.length, closed: results.filter(Boolean).length, keptTabId: keep.id, keptUrl: keep.url };
+}
+
+async function ensureCharacterFlowTab({ active = false, projectId = "" } = {}) {
   if (Number.isInteger(characterFlowTabId)) {
     try {
       const current = await chrome.tabs.get(characterFlowTabId);
-      if (current?.url?.includes("labs.google/fx")) {
+      if (isFlowTabUrl(current?.url) && !isFlowMarketingUrl(current?.url)) {
+        await reviveFlowTabIfNeeded(characterFlowTabId);
+        await parkFlowTabOnProject(characterFlowTabId, projectId);
         if (active) await focusTab(current);
-        await closeStaleFlowTabs(characterFlowTabId);
         return { provider: PROVIDER.GOOGLE_FLOW, tabId: characterFlowTabId, reused: true };
       }
     } catch {
@@ -880,31 +1064,45 @@ async function ensureCharacterFlowTab({ active = false } = {}) {
   }
 
   const existing = await findCharacterFlowTab();
+  if (existing && isFlowMarketingUrl(existing.url)) {
+    // Reuse the tab, but put it back on the app first.
+    characterFlowTabId = existing.id;
+    await returnFlowTabToApp(existing.id);
+    await parkFlowTabOnProject(existing.id, projectId);
+    if (active) await focusTab(existing);
+    return { provider: PROVIDER.GOOGLE_FLOW, tabId: existing.id, reused: true };
+  }
   if (existing) {
     characterFlowTabId = existing.id;
-    await waitForTabComplete(existing.id);
+    if (!(await reviveFlowTabIfNeeded(existing.id))) await waitForTabComplete(existing.id);
+    await parkFlowTabOnProject(existing.id, projectId);
     if (active) await focusTab(existing);
-    await closeStaleFlowTabs(existing.id);
     return { provider: PROVIDER.GOOGLE_FLOW, tabId: existing.id, reused: true };
   }
 
-  if (!characterFlowTabCreating) {
-    characterFlowTabCreating = (async () => {
+  // Capture the in-flight promise into a local: .finally() below clears the shared slot as soon
+  // as it settles, so reading the variable again after the await can find null.
+  let creating = characterFlowTabCreating;
+  if (!creating) {
+    creating = (async () => {
       const tab = await chrome.tabs.create({
-        url: PROVIDERS[PROVIDER.GOOGLE_FLOW].url,
+        // Open straight into the room when one was named - one navigation instead of home-then-park.
+        url: flowProjectUrl(projectId) || PROVIDERS[PROVIDER.GOOGLE_FLOW].url,
         active,
       });
       if (!Number.isInteger(tab?.id)) throw new Error("Flow tab could not be opened");
       await waitForTabComplete(tab.id);
       await wait(FLOW_TAB_WARMUP_MS);
       characterFlowTabId = tab.id;
-      await closeStaleFlowTabs(tab.id);
       return { provider: PROVIDER.GOOGLE_FLOW, tabId: tab.id, reused: false };
     })().finally(() => {
       characterFlowTabCreating = null;
     });
+    characterFlowTabCreating = creating;
   }
-  return characterFlowTabCreating;
+  const created = await creating;
+  await parkFlowTabOnProject(created.tabId, projectId);
+  return created;
 }
 
 async function focusTab(tab) {
@@ -986,41 +1184,145 @@ async function connectProviderSession(data = {}) {
   };
 }
 
-async function mintCharacterCaptcha(data) {
+
+// ---------------------------------------------------------------- Flow batchexecute (A / B)
+//
+// Flow moved off labs.google's REST API onto flow.google.com's Boq "batchexecute" RPC. Creating
+// a room is rpcid jHPbke, captured from a real session:
+//
+//   POST /_/AiSandboxAngularFrontend/data/batchexecute?rpcids=jHPbke&source-path=/&bl=<build>
+//        &f.sid=<session>&hl=<lang>&_reqid=<n>&rt=c
+//   f.req=[[["jHPbke","[\"projects/*\",[null,[\"<title>\"]],[null,22]]",null,"generic"]]]&at=<xsrf>
+//   -> response is Google's chunked envelope; the jHPbke frame carries ["<projectId>",["<title>"]]
+//
+// Unlike the old API this needs three values that only exist inside the page - at (XSRF),
+// f.sid (session) and bl (frontend build id) - which is why there are two ways to do it and
+// both are shipped for comparison. Note there is NO reCAPTCHA token anywhere in this call.
+//
+// Reads Boq's page globals. WIZ_global_data is the object the Angular frontend itself reads
+// these from, so they are always the values the live page would send.
+function readFlowWebTokensInPage() {
+  const data = (typeof window !== "undefined" && window.WIZ_global_data) || {};
+  return {
+    at: String(data.SNlM0e || ""),          // XSRF token
+    sid: String(data.FdrFJe || ""),         // f.sid
+    bl: String(data.cfb2h || ""),           // frontend build id
+    hl: String(data.EP1ykd ? "" : (document.documentElement.lang || "en")),
+    url: location.href,
+  };
+}
+
+// Runs entirely inside the Flow page (mode A): same origin, same cookies, same tokens the app
+// itself uses, so nothing has to be exported and nothing can go stale between read and send.
+async function createFlowRoomInPage(title) {
+  const data = (typeof window !== "undefined" && window.WIZ_global_data) || {};
+  const at = String(data.SNlM0e || "");
+  const sid = String(data.FdrFJe || "");
+  const bl = String(data.cfb2h || "");
+  if (!at || !bl) return { ok: false, error: `page tokens missing at=${Boolean(at)} bl=${Boolean(bl)} url=${location.href}` };
+
+  const inner = JSON.stringify(["projects/*", [null, [String(title || "Blue Viral")]], [null, 22]]);
+  const freq = JSON.stringify([[["jHPbke", inner, null, "generic"]]]);
+  const params = new URLSearchParams({
+    rpcids: "jHPbke",
+    "source-path": "/",
+    bl,
+    hl: document.documentElement.lang || "en",
+    _reqid: String(Math.floor(Math.random() * 900000) + 100000),
+    rt: "c",
+  });
+  if (sid) params.set("f.sid", sid);
+
+  let text;
+  try {
+    const response = await fetch(`/_/AiSandboxAngularFrontend/data/batchexecute?${params}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Same-Domain": "1" },
+      body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(at)}&`,
+    });
+    text = await response.text();
+    if (!response.ok) return { ok: false, error: `HTTP ${response.status}`, body: text.slice(0, 300) };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+  // Response is Google's chunked-JSON envelope prefixed with )]}' - find the jHPbke frame and
+  // read the project id out of its (string-encoded) payload.
+  try {
+    const frame = /\["wrb\.fr","jHPbke","((?:\\.|[^"\\])*)"/s.exec(text);
+    if (!frame) return { ok: false, error: "jHPbke frame not found", body: text.slice(0, 300) };
+    const payload = JSON.parse(JSON.parse(`"${frame[1]}"`));
+    const projectId = Array.isArray(payload) ? String(payload[0] || "") : "";
+    if (!projectId) return { ok: false, error: "no projectId in response", body: text.slice(0, 300) };
+    return { ok: true, projectId, title: String(title || "") };
+  } catch (error) {
+    return { ok: false, error: `parse failed: ${error?.message || error}`, body: text.slice(0, 300) };
+  }
+}
+
+// Both modes need a Flow APP tab (never the /about marketing page) to run in.
+async function flowAppTabId() {
   const opened = await ensureCharacterFlowTab();
+  const tab = await chrome.tabs.get(opened.tabId).catch(() => null);
+  if (isFlowMarketingUrl(tab?.url)) await returnFlowTabToApp(opened.tabId);
+  return opened.tabId;
+}
+
+async function runInFlowPage(func, args = []) {
+  const tabId = await flowAppTabId();
+  const results = await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func, args });
+  return { tabId, result: results?.[0]?.result };
+}
+
+async function mintCharacterCaptcha(data) {
   const siteKey = typeof data?.siteKey === "string" ? data.siteKey : "";
   const captchaAction = typeof data?.captchaAction === "string" ? data.captchaAction : "";
   if (!siteKey || !captchaAction) throw new Error("siteKey and captchaAction are required");
 
   let lastError = "reCAPTCHA Enterprise is not ready";
+  let tabId = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    // Resolve the tab per attempt: the retry below reloads the page, and a tab can also be
+    // closed between attempts, so a tabId read once up front can be stale by the second try.
+    const opened = await ensureCharacterFlowTab({ projectId: data?.projectId || "" });
+    tabId = opened.tabId;
     try {
       const results = await chrome.scripting.executeScript({
-        target: { tabId: opened.tabId },
+        target: { tabId },
         world: "MAIN",
         func: mintRecaptchaInPage,
         args: [siteKey, captchaAction],
       });
       const result = results?.[0]?.result;
       if (typeof result?.token === "string" && result.token) {
-        return { provider: PROVIDER.GOOGLE_FLOW, tabId: opened.tabId, token: result.token };
+        return { provider: PROVIDER.GOOGLE_FLOW, tabId, token: result.token };
       }
       lastError = result?.error || lastError;
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
     }
-    if (attempt === 0) await wait(2_000);
+    if (attempt === 0) {
+      // WAIT, do not reload. Reloading resets the page's grecaptcha context, so a reload here
+      // makes the retry strictly worse than the first attempt - and on a shared tab it also
+      // pulls the page out from under every other job minting at the same time. grecaptcha
+      // loads lazily, so the usual reason a first mint misses is simply that it had not
+      // finished initialising. Giving it a moment is what the reference implementation does,
+      // and reviveFlowTabIfNeeded above already handles the genuinely-dead-tab case.
+      await wait(2_000);
+    }
   }
   throw new Error(lastError);
 }
 
-async function refreshCharacterCaptcha() {
+async function refreshCharacterCaptcha(projectId = "") {
   if (!characterFlowTabRefreshing) {
     characterFlowTabRefreshing = (async () => {
-      const opened = await ensureCharacterFlowTab();
-      await chrome.tabs.update(opened.tabId, { url: "https://labs.google/fx" });
+      const opened = await ensureCharacterFlowTab({ projectId });
+      await chrome.tabs.update(opened.tabId, { url: "https://flow.google.com/?reload=1" });
       await waitForTabComplete(opened.tabId, 30_000);
-      await chrome.tabs.update(opened.tabId, { url: PROVIDERS[PROVIDER.GOOGLE_FLOW].url });
+      // Land back on the room when one was named. Returning to the home page here would undo the
+      // parking and put the next mint back on a page that carries no grecaptcha.
+      await chrome.tabs.update(opened.tabId, { url: flowProjectUrl(projectId) || PROVIDERS[PROVIDER.GOOGLE_FLOW].url });
       await waitForTabComplete(opened.tabId, 30_000);
       characterFlowTabId = opened.tabId;
       return { provider: PROVIDER.GOOGLE_FLOW, tabId: opened.tabId };
@@ -1033,8 +1335,17 @@ async function refreshCharacterCaptcha() {
 
 async function mintRecaptchaInPage(siteKey, captchaAction) {
   try {
+    // The Flow app loads reCAPTCHA lazily, so on a tab that has just opened grecaptcha is not
+    // there yet. Bailing on the first look reported "not ready" for a page that was only a
+    // second away from having it. Injecting the script ourselves is not an option here: the
+    // page enforces Trusted Types and its CSP blocks the recaptcha script (both verified live),
+    // so waiting for the app to load it is the only route.
+    const deadline = Date.now() + 20_000;
+    while ((typeof grecaptcha === "undefined" || !grecaptcha.enterprise) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
     if (typeof grecaptcha === "undefined" || !grecaptcha.enterprise) {
-      return { token: null, error: "grecaptcha.enterprise not ready" };
+      return { token: null, error: `grecaptcha.enterprise not ready at ${location.href}` };
     }
     await new Promise((resolve) => grecaptcha.enterprise.ready(resolve));
     const token = await Promise.race([
@@ -1205,11 +1516,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     bridgeProviderRequest(PROVIDER.GOOGLE_FLOW, "POST").then(sendResponse);
     return true;
   }
+
+  if (message?.type === POPUP_CLOSE_STALE_FLOW_TABS) {
+    collapseFlowTabsToNewest()
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error instanceof Error ? error.message : "tabs could not be closed" }));
+    return true;
+  }
 });
 
 function hostPatternMatches(pattern, url) {
   try {
     const host = new URL(url).hostname;
+    if (pattern.includes("flow.google.com")) return host === "flow.google.com";
     if (pattern.includes("labs.google")) return host === "labs.google";
     if (pattern.includes("grok.com")) return host === "grok.com";
     if (pattern.includes("tiktok.com")) return host === "tiktok.com" || host.endsWith(".tiktok.com");
@@ -1235,14 +1554,14 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     void extensionInstallId().then((installId) => captureAndCleanWakeTabs(installId));
   }
   if (changeInfo.status !== "complete" || typeof tab?.url !== "string") return;
-  if (tab.url.startsWith("https://labs.google/")) scheduleAutoCapture(PROVIDER.GOOGLE_FLOW);
+  if (tab.url.startsWith("https://labs.google/") || tab.url.startsWith("https://flow.google.com/")) scheduleAutoCapture(PROVIDER.GOOGLE_FLOW);
   if (tab.url.startsWith("https://grok.com/")) scheduleAutoCapture(PROVIDER.GROK);
 });
 
 chrome.cookies.onChanged.addListener(({ cookie, removed }) => {
   if (removed || !cookie?.value) return;
   const domain = String(cookie.domain || "").replace(/^\./, "").toLowerCase();
-  if (domain === "labs.google" && LABS_SESSION_COOKIE.test(cookie.name)) scheduleAutoCapture(PROVIDER.GOOGLE_FLOW);
+  if (FLOW_COOKIE_DOMAINS.includes(domain) && LABS_SESSION_COOKIE.test(cookie.name)) scheduleAutoCapture(PROVIDER.GOOGLE_FLOW);
   if (domain === "grok.com" && GROK_SESSION_COOKIES.has(cookie.name)) scheduleAutoCapture(PROVIDER.GROK);
 });
 

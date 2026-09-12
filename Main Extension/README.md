@@ -57,13 +57,21 @@ Every message is a JSON envelope:
 
 ## Required installed build
 
-The source build is Extension **0.15.3**, protocol **4**, with exactly these capabilities:
+The source build is Extension **0.17.9**, protocol **4**. The Bridge accepts any build from
+**0.15.3** up to the source version, so a Chrome that is a few builds behind still connects; a
+version below the floor, or above the source version, is refused.
+
+Every accepted build must advertise these baseline capabilities:
 
 `ping,status,ensureFlowTab,harvestLabs,mintCaptcha,refreshCaptcha,connectProvider,generateGrok,scanTikTokProfile,publishTikTok`
 
-After updating source, open `chrome://extensions`, enable Developer mode, and click **Reload** on **Blue Viral Main Extension**. Confirm `/api/extension/status` reports version `0.15.3`, compatibility `ok: true`, and no missing/unexpected/duplicate capabilities before pressing Run. Main supports both Google Flow and TikTok; the optional `Support Extension` package supports TikTok only in another Chrome/profile.
+Newer capabilities (`flowRoomCreate`, `flowWebTokens`) are optional: a supported older build that
+predates them still connects, and `/api/extension/status` lists them under
+`missingOptionalCapabilities` so it is clear which features that build cannot run.
 
-The MV3 worker uses a 0.5-minute alarm plus bidirectional correlated heartbeat frames. The Bridge pings every 15 seconds, requires a pong within 10 seconds, and waits up to 45 seconds for the same `installId` to reconnect before a media/captcha stage fails. Close diagnostics contain only timestamps, numeric close code, reason category, and reconnect count.
+After updating source, open `chrome://extensions`, enable Developer mode, and click **Reload** on **Blue Viral Main Extension**. Confirm `/api/extension/status` reports compatibility `ok: true` and no missing/unexpected/duplicate capabilities before pressing Run. Main supports both Google Flow and TikTok; the optional `Support Extension` package supports TikTok only in another Chrome/profile.
+
+The MV3 worker uses a 0.5-minute alarm plus bidirectional correlated heartbeat frames. The Bridge pings every 15 seconds with a 10-second pong deadline, but never drops a socket that has a command in flight, and otherwise needs three consecutive missed pongs (~45 seconds) before terminating it; it then waits up to 45 seconds for the same `installId` to reconnect before a media/captcha stage fails. Close diagnostics contain only timestamps, numeric close code, reason category, and reconnect count.
 - `ext.status`: non-terminal status correlated by `jobId`.
 - `ext.result`: terminal successful result correlated by `jobId`.
 - `ext.error`: terminal validation or command error correlated by `jobId` where possible.

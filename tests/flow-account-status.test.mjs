@@ -191,7 +191,11 @@ test("server and external Flow adapter expose only safe fields and parse both cr
   assert.match(server, /url\.pathname === "\/api\/flow\/account-status"/);
   assert.match(server, /url\.searchParams\.get\("refresh"\) === "1"/);
   assert.match(server, /expectedAccountIdentity:\s*account\.id \|\| account\.email/);
-  assert.match(server, /flowAccountStatus\.get\(\{[\s\S]*failClosed:\s*true/);
+  // failClosed is conditional now, not always true: a free low-priority model has no positive
+  // credit to check, so failing closed on the credit lookup would block a run that cannot cost
+  // anything. Paid models still fail closed.
+  assert.match(server, /flowAccountStatus\.get\(\{[\s\S]*failClosed:\s*creditRequired/);
+  assert.match(server, /expectedBindingKey:/);
   assert.match(runner, /await context\.onGenerationTerminal\?\.\(\)/);
   assert.match(server, /onGenerationTerminal:\s*async[\s\S]*flowAccountStatus\.invalidate/);
   assert.match(adapter, /if name\.lower\(\) != "key"/);

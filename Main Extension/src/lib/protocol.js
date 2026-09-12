@@ -24,6 +24,13 @@ export const ACTION = Object.freeze({
   GENERATE_GROK: "generateGrok",
   SCAN_TIKTOK_PROFILE: "scanTikTokProfile",
   PUBLISH_TIKTOK: "publishTikTok",
+  // Flow moved to flow.google.com's batchexecute RPC. Two ways to drive it, both shipped so
+  // they can be compared on the real account:
+  //   A) FLOW_ROOM_CREATE - the Extension performs the whole call inside the Flow page.
+  //   B) FLOW_WEB_TOKENS  - the Extension only reads the page's at/f.sid/bl and the Bridge
+  //      performs the call, which is how the old labs.google integration worked.
+  FLOW_ROOM_CREATE: "flowRoomCreate",
+  FLOW_WEB_TOKENS: "flowWebTokens",
 });
 
 export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
@@ -37,6 +44,8 @@ export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
   ACTION.GENERATE_GROK,
   ACTION.SCAN_TIKTOK_PROFILE,
   ACTION.PUBLISH_TIKTOK,
+  ACTION.FLOW_ROOM_CREATE,
+  ACTION.FLOW_WEB_TOKENS,
 ]);
 
 export const PROVIDER = Object.freeze({
@@ -86,14 +95,33 @@ async function storedPort() {
   return null;
 }
 
+function compareVersions(left, right) {
+  const parse = (value) => String(value || "").trim().split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const a = parse(left);
+  const b = parse(right);
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const diff = (a[index] || 0) - (b[index] || 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
 function compatibleHealth(payload) {
   if (!isRecord(payload)) return false;
   const service = String(payload.service || "").toLowerCase();
   const version = payload.protocolVersion ?? payload.protocol_version;
   const expectedExtensionVersion = String(payload.extensionVersion || "");
-  return service === "blue-viral"
-    && Number(version) === PROTOCOL_VERSION
-    && expectedExtensionVersion === chrome.runtime.getManifest().version;
+  if (service !== "blue-viral" || Number(version) !== PROTOCOL_VERSION) return false;
+
+  const own = chrome.runtime.getManifest().version;
+  // A Bridge that advertises a floor supports a RANGE of Extension builds, so this one only has
+  // to sit inside it. Without that field the Bridge is older than this check and still expects an
+  // exact match, so fall back to equality rather than optimistically connecting to it.
+  const minimum = String(payload.extensionVersionMinimum || "");
+  if (minimum && /^\d+(?:\.\d+)*$/.test(own) && /^\d+(?:\.\d+)*$/.test(minimum) && /^\d+(?:\.\d+)*$/.test(expectedExtensionVersion)) {
+    return compareVersions(own, minimum) >= 0 && compareVersions(own, expectedExtensionVersion) <= 0;
+  }
+  return expectedExtensionVersion === own;
 }
 
 async function healthInfo(port) {

@@ -4,7 +4,7 @@ const BRIDGE_PORT_END = 22322;
 // value makes the Project UI report the Extension as offline even when the
 // local Bridge is connected and Flow is authenticated.
 const BLUE_VIRAL_BRIDGE_PROTOCOL_VERSION = 4;
-const BLUE_VIRAL_EXTENSION_VERSION = "0.15.3";
+const BLUE_VIRAL_EXTENSION_VERSION = "0.17.9";
 const BLUE_VIRAL_QUEUE_RUNNER_BATCH_VERSION = 1;
 
 let bridgeBaseUrlPromise: Promise<string> | null = null;

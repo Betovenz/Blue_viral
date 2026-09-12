@@ -360,6 +360,16 @@ export async function uploadFlowReference(input, context) {
   };
 }
 
+// A reCAPTCHA REJECTION, as opposed to any other 403. Kept deliberately narrow: it must name
+// reCAPTCHA, because the safety it unlocks (resubmitting after the HTTP call already went out)
+// only holds for a request Google turned away before starting any generation. A bare 403 can also
+// mean a revoked session or a blocked project, where a resubmit could double-bill.
+function isRecaptchaRejection(message = "") {
+  const value = String(message || "");
+  return /recaptcha\s+(?:evaluation|assessment)\s+failed/i.test(value)
+    || (/\b403\b/.test(value) && /recaptcha/i.test(value));
+}
+
 export async function generateFlowMedia(input, context) {
   const mediaType = input?.mediaType;
   if (!['image', 'video'].includes(mediaType)) throw new Error("mediaType must be image or video");
@@ -380,6 +390,9 @@ export async function generateFlowMedia(input, context) {
     : null;
   let acceptedNotified = false;
   let directAttemptStarted = false;
+  // Set only when a definitive provider-side failure forces a resubmit; see the
+  // MEDIA_GENERATION_STATUS_FAILED branch below for why the seed has to move.
+  let resubmitSeed = null;
   const invokeDirectApi = (payload) => {
     directAttemptStarted = true;
     return runPython(payload, context.signal);
@@ -388,7 +401,10 @@ export async function generateFlowMedia(input, context) {
   const execute = async () => {
     if (!account?.installId) throw new Error("Flow account is not bound to a Chrome profile");
     const commandOptions = { signal: context.signal, reconnectGraceMs: 45_000 };
-    const ensured = await context.extensionCommand("ensureFlowTab", { provider: "google_flow" }, 45_000, account.installId, commandOptions);
+    // Pass the room: grecaptcha is only loaded by a Flow PROJECT page, never by the home page, so
+    // the tab has to be parked on the room before anything tries to mint against it. The timeout
+    // covers a reload plus the tab warm-up that parking can cost.
+    const ensured = await context.extensionCommand("ensureFlowTab", { provider: "google_flow", projectId: input.projectId || "" }, 90_000, account.installId, commandOptions);
     if (!ensured?.ok) throw new Error("Extension could not open the Flow tab for the selected account");
     const basePayload = {
       source: "google_labs", mediaType, prompt,
@@ -398,7 +414,7 @@ export async function generateFlowMedia(input, context) {
         projectId: input.projectId || "", startImageMediaId: input.startImageMediaId || "",
         productImage: input.referenceImage || "", aspect: "portrait",
         referenceImageIds: Array.isArray(input.referenceImageIds) ? input.referenceImageIds : [],
-        seed: Number.isInteger(Number(input.seed)) ? Number(input.seed) : undefined,
+        seed: resubmitSeed ?? (Number.isInteger(Number(input.seed)) ? Number(input.seed) : undefined),
         imageModel: imageModel || FLOW_IMAGE_MODEL, videoModel: video?.videoModel || "veo_3_1_i2v_lite",
         videoModelName: video?.videoModel || "veo_3_1_i2v_lite",
         promptVideo: mediaType === "video" ? prompt : "",
@@ -411,7 +427,7 @@ export async function generateFlowMedia(input, context) {
         options: { ...basePayload.options, ...acceptedCheckpoint },
       });
     }
-    const captcha = await context.extensionCommand("mintCaptcha", { provider: "google_flow", siteKey: SITE_KEY, captchaAction }, 90_000, account.installId, commandOptions);
+    const captcha = await context.extensionCommand("mintCaptcha", { provider: "google_flow", siteKey: SITE_KEY, captchaAction, projectId: input.projectId || "" }, 150_000, account.installId, commandOptions);
     if (!captcha?.token) throw new Error(`Extension did not mint ${captchaAction} reCAPTCHA`);
     if (mediaType === "image") {
       acceptedCheckpoint = await invokeDirectApi({
@@ -467,9 +483,37 @@ export async function generateFlowMedia(input, context) {
       // every future retry against a permanently dead operation.
       acceptedCheckpoint = null;
       directAttemptStarted = false;
+      // ...and move the SEED for video. A definitive failure means Flow evaluated this exact
+      // request and refused it - resubmitting the identical prompt, start image and seed just
+      // reproduces the same refusal. Flow's own audio-generation failure ("สร้างเสียงไม่สำเร็จ",
+      // billed as free) is the common case, and with a fixed seed it burned all nine in-room
+      // retries and then fresh rooms, every attempt failing identically.
+      //
+      // Images keep their seed: a storyboard's likeness comes from the referenced character
+      // media, but the seed is what the runner pins for reproducibility, so it is not ours to
+      // change here. A video's identity comes from its start image, so its seed is free to move.
+      if (mediaType === "video") resubmitSeed = Math.floor(Math.random() * 1_000_000);
       raw = await execute();
     } else if (acceptedCheckpoint) {
       throw new Error(`Accepted Flow generation must be reconciled before resubmit: ${message}`);
+    } else if (isRecaptchaRejection(message)) {
+      // Google refused the request AT THE reCAPTCHA GATE. The assessment runs before any
+      // generation is started, so nothing was created and no credit was spent - this is the one
+      // 403 that stays safe to resubmit even though the HTTP call already went out, which is why
+      // it is checked ahead of the directAttemptStarted guards below.
+      //
+      // Without this ordering the guard swallowed it: `directAttemptStarted` was already true, so
+      // a plain captcha rejection was reported as "outcome is unconfirmed; provider resubmit is
+      // blocked" and never reached the refresh-and-retry branch written for exactly this case a
+      // few lines down. Measured on 10 parallel video submits: 2 came back this way and both were
+      // escalated into a whole-step retry (new mint, possibly a new room) instead of a cheap
+      // captcha refresh.
+      //
+      // directAttemptStarted is cleared so the resubmit below is judged on its own outcome rather
+      // than inheriting this attempt's.
+      directAttemptStarted = false;
+      await context.extensionCommand("refreshCaptcha", { provider: "google_flow", projectId: input.projectId || "" }, 150_000, account.installId, { signal: context.signal, reconnectGraceMs: 45_000 });
+      raw = await execute();
     } else if (directAttemptStarted && mediaType === "image" && input.allowUncheckpointedImageResubmit === true) {
       const retryable = new Error(`Flow storyboard attempt returned no accepted media: ${message}`);
       retryable.code = "FLOW_STORYBOARD_NO_RESULT";
@@ -478,7 +522,7 @@ export async function generateFlowMedia(input, context) {
     } else if (directAttemptStarted) {
       throw new Error(`Direct Flow attempt outcome is unconfirmed; provider resubmit is blocked: ${message}`);
     } else if (/captcha|recaptcha|permission_denied|unusual activity|\b403\b/i.test(message)) {
-      await context.extensionCommand("refreshCaptcha", { provider: "google_flow" }, 90_000, account.installId, { signal: context.signal, reconnectGraceMs: 45_000 });
+      await context.extensionCommand("refreshCaptcha", { provider: "google_flow", projectId: input.projectId || "" }, 150_000, account.installId, { signal: context.signal, reconnectGraceMs: 45_000 });
       raw = await execute();
     } else if (/unauthori[sz]ed|login|session|access token|\b401\b/i.test(message) && typeof context.refreshAccount === "function") {
       account = await context.refreshAccount(account.installId);

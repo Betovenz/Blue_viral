@@ -56,16 +56,25 @@ test("Device Manager uses a larger authorized area and a minimal detected ADB ta
   ]);
   assert.match(client, /อุปกรณ์ที่อนุญาตให้ใช้งาน/);
   assert.match(client, /ADB ที่ตรวจพบ/);
-  assert.match(client, /UDID \/ Serial/);
+  // The detected-ADB list became a search box over cards rather than a table with column
+  // headings, so the old "UDID / Serial" heading is gone - the placeholder is what names the
+  // fields now.
+  assert.match(client, /ค้นหารุ่น, UDID, Serial หรือ Port/);
   assert.match(client, /ADB Port/);
   assert.match(client, /localAdbBridgeFetch\("\/devices"/);
   assert.doesNotMatch(client, /127\.0\.0\.1:23480/);
   assert.match(client, /<Pencil/);
-  assert.match(client, /moveAuthorizedDevice/);
+  // Order is TYPED, not nudged: any positive number, duplicates allowed, display sorts by it.
+  // That replaced the move-up/move-down buttons, so there is no moveAuthorizedDevice any more.
+  assert.match(client, /onMoveOrder=\{\(orderNumber\) => setDeviceOrderNumber\(device\.serial, orderNumber\)\}/);
+  assert.match(client, /\(left\.device\.orderNumber \?\? Number\.MAX_SAFE_INTEGER\) - \(right\.device\.orderNumber \?\? Number\.MAX_SAFE_INTEGER\)/);
   assert.match(client, /String\(device\.orderNumber \|\| 1\)\.padStart\(2, "0"\)/);
   assert.doesNotMatch(client, /เรียงชื่อเป็นตัวเลข/);
   assert.doesNotMatch(client, /<th>ชื่อ/);
-  assert.match(css, /grid-template-rows:\s*minmax\(330px, 1\.75fr\)\s+minmax\(185px, \.75fr\)/);
+  // The authorized area takes the space and the detected strip sizes to its content, with the
+  // two-row split only reappearing on taller viewports.
+  assert.match(css, /\.workspace \{[^}]*grid-template-rows: minmax\(0, 1fr\) auto/);
+  assert.match(css, /grid-template-rows: minmax\(360px, 1\.7fr\) minmax\(220px, 1fr\)/);
   assert.match(registry, /authorized: boolean/);
   assert.match(registry, /shownOnPost: boolean/);
   assert.match(registry, /orderNumber: number \| null/);

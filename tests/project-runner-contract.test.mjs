@@ -122,7 +122,7 @@ test("Extension advertises harvestLabs and has MV3 scripting permission for capt
   const registry = fs.readFileSync(new URL("../bridge/extension-registry.mjs", import.meta.url), "utf8");
   const server = fs.readFileSync(new URL("../bridge/server.mjs", import.meta.url), "utf8");
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "0.15.3");
+  assert.equal(manifest.version, "0.17.9");
   assert.equal(manifest.name, "Blue Viral Main Extension");
   assert.equal(manifest.action.default_title, "Blue Viral Main Extension");
   for (const size of [16, 32, 48, 128]) {
@@ -133,9 +133,9 @@ test("Extension advertises harvestLabs and has MV3 scripting permission for capt
   assert.match(protocol, /PROTOCOL_VERSION\s*=\s*4/);
   assert.match(protocol, /HARVEST_LABS:\s*"harvestLabs"/);
   assert.doesNotMatch(`${protocol}\n${extension}\n${server}`, /openProviderTab|OPEN_PROVIDER_TAB/);
-  assert.match(registry, /EXPECTED_EXTENSION_VERSION\s*=\s*"0\.15\.3"/);
+  assert.match(registry, /EXPECTED_EXTENSION_VERSION\s*=\s*"0\.17\.9"/);
   const localBridge = fs.readFileSync(new URL("../lib/client/local-bridge.ts", import.meta.url), "utf8");
-  assert.match(localBridge, /BLUE_VIRAL_EXTENSION_VERSION\s*=\s*"0\.15\.3"/);
+  assert.match(localBridge, /BLUE_VIRAL_EXTENSION_VERSION\s*=\s*"0\.17\.9"/);
   assert.match(registry, /EXTENSION_PROTOCOL_VERSION\s*=\s*4/);
   assert.match(server, /v:\s*EXTENSION_PROTOCOL_VERSION/);
   assert.doesNotMatch(server, /v:\s*2\b/);

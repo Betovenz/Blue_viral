@@ -350,7 +350,23 @@ export async function listResults() {
     delete publicRow.projectVideoModel;
     delete publicRow.projectSceneDurationSec;
     delete publicRow.projectSceneCount;
-    return { ...publicRow, ...settings, durationSeconds, sceneCount, metadata };
+    // A project's gender is NOT a column on `projects` - it is one field inside the draft's
+    // content_json (see createProject's `setup` object), which the queue snapshot carries along
+    // as snapshot.draft.contentJson. Selecting it as `p.gender` made the whole query fail with
+    // "no such column", which took out /api/results and with it the Dashboard and the ADB
+    // page's media library.
+    //
+    // Exposed as "gender" so it lines up with the Bridge's Final-video-log rows, which the
+    // /api/results route merges into this same list under that name. Two different key names
+    // for the same fact would leave the consumer guessing which source a row came from.
+    const snapshotDraft = queueSnapshot.draft && typeof queueSnapshot.draft === "object"
+      ? queueSnapshot.draft as Record<string, unknown>
+      : {};
+    let draftContent: Record<string, unknown> = {};
+    try { draftContent = JSON.parse(String(snapshotDraft.contentJson || "{}")) as Record<string, unknown>; } catch { draftContent = {}; }
+    const rawGender = snapshotProject.gender ?? draftContent.gender;
+    const gender = rawGender === "male" || rawGender === "female" ? rawGender : "";
+    return { ...publicRow, ...settings, gender, durationSeconds, sceneCount, metadata };
   });
   return selectTopLevelResults(serialized);
 }

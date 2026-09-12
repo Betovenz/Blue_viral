@@ -73,7 +73,11 @@ test("keeps the Characters editor and direct Generate result wired into Create P
   assert.match(charactersPage, /สุ่มลักษณะตัวละคร/);
   assert.match(charactersPage, /type="button"[\s\S]*className="randomize-character-prompt"/);
   assert.match(charactersPage, /update\("prompt", randomCharacterAppearancePrompt/);
-  assert.match(charactersPage, /ค่าเริ่มต้นเป็นผู้ใหญ่ชาวไทยร่วมสมัย · แก้สัญชาติเองได้ · สุ่มตามเพศที่เลือกและแทนที่ Prompt ปัจจุบัน · ไม่สร้างภาพหรือ Job/);
+  // The helper copy was rewritten when the Prompt became live-bound to name/career/gender.
+  // What it still has to say is the part operators act on: the random button REPLACES the
+  // current Prompt, and nothing here creates an image or a Job.
+  assert.match(charactersPage, /Prompt จะเปลี่ยนตามชื่อ อาชีพ และเพศแบบ Real-time/);
+  assert.match(charactersPage, /ปุ่มสุ่มจะแทนที่ Prompt ปัจจุบัน · ไม่สร้างภาพหรือ Job/);
   assert.match(charactersPage, /id="character-prompt-helper" className="character-prompt-helper"/);
   assert.match(charactersPage, /aria-describedby="character-prompt-helper"/);
   assert.match(charactersCss, /character-appearance-prompt/);

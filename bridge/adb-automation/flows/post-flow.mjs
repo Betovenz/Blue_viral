@@ -27,6 +27,26 @@ function pickLines(pool, count) {
 // media: { id, title, localFilePath } from resolveAndDownloadMedia(). cfg: mapped
 // DeviceSettings (see ../../config-map.mjs) — only postCaptionText / postReturnWaitMs /
 // remoteDir are read here.
+// Marks the Result as posted in the app, exactly as the TikTok Web page does after its own
+// successful publish (PATCH /api/results?id=...). Without this an ADB post left the Result
+// looking un-posted everywhere outside the ADB page's own history file, so Results kept
+// offering it and distribution kept handing it out.
+//
+// Best-effort on purpose: the video IS already on TikTok by the time this runs, so a failure
+// to record that must not turn a successful post into a failed one.
+async function markResultPosted(appBaseUrl, resultId, log) {
+  if (!appBaseUrl || !resultId) return;
+  try {
+    const response = await fetch(`${appBaseUrl.replace(/\/$/, "")}/api/results?id=${encodeURIComponent(resultId)}`, {
+      method: "PATCH",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) log(`Post: บันทึกสถานะ "โพสต์แล้ว" ไม่สำเร็จ (HTTP ${response.status})`);
+  } catch (error) {
+    log(`Post: บันทึกสถานะ "โพสต์แล้ว" ไม่สำเร็จ — ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 export async function postFlow(deviceId, media, cfg = {}, { log = () => {} } = {}) {
   let remotePath;
   try {
@@ -65,6 +85,7 @@ export async function postFlow(deviceId, media, cfg = {}, { log = () => {} } = {
       // Records this file as "posted" for this device, so a later "กระจายงาน" run excludes it
       // via the used-media history — the seam that mechanism was built for, now real.
       if (media.id) appendPostHistory({ deviceId, fileName: media.id, status: "success" });
+      await markResultPosted(cfg.appBaseUrl, media.id, log);
       return { status: "success", title: media.title };
     }
     throw new Error("post-flow: TikTok flow restart exhausted");

@@ -15,7 +15,7 @@ const profiles = [
 
 test("wake policy keeps continuous providers open and closes temporary jobs", () => {
   assert.deepEqual(commandWakePolicy("mintCaptcha", { provider: "google_flow" }), {
-    mode: "persistent", closeOnSuccess: false, url: "https://labs.google/fx/tools/flow",
+    mode: "persistent", closeOnSuccess: false, url: "https://flow.google.com/",
   });
   assert.deepEqual(commandWakePolicy("generateGrok", { provider: "grok" }), {
     mode: "persistent", closeOnSuccess: false, url: "https://grok.com/imagine",
@@ -112,7 +112,7 @@ test("Portable Extension is discovered from the manifest at its versioned app pa
   await fs.writeFile(path.join(extension, "manifest.json"), JSON.stringify({
     manifest_version: 3,
     name: "Blue Viral Main Extension",
-    version: "0.15.3",
+    version: "0.17.9",
   }));
   await fs.writeFile(path.join(profile, "Preferences"), "{}");
   await fs.writeFile(path.join(profile, "Secure Preferences"), JSON.stringify({
