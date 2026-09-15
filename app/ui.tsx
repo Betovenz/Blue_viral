@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  CirclePlus, Clock3, FileText, LayoutDashboard, List, LogOut,
+  CirclePlus, Clapperboard, Clock3, FileText, LayoutDashboard, List, LogOut,
   Mars, Music2, PanelsTopLeft, ScrollText, Settings, SquarePlay,
   TimerReset, UserRound, UsersRound, Venus
 } from "lucide-react";
@@ -16,7 +16,10 @@ import { ThemeToggle } from "./theme-toggle";
 import { AnnouncementPopup } from "./announcement-popup";
 
 const nav = [
+  // "/" is the Auto React Dashboard (phones posting + following). The old Dashboard - the
+  // Flow/Grok generation queue - lives on as Generate video.
   { key: "dashboard", icon: LayoutDashboard, label: "Dashboard", href: "/" },
+  { key: "generate", icon: Clapperboard, label: "Generate video", href: "/generate-video" },
   { key: "create", icon: CirclePlus, label: "Create Project", href: "/create-project" },
   { key: "characters", icon: UserRound, label: "Characters", href: "/characters" },
   { key: "results", icon: SquarePlay, label: "Results", href: "/results" },

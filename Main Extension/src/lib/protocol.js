@@ -31,6 +31,11 @@ export const ACTION = Object.freeze({
   //      performs the call, which is how the old labs.google integration worked.
   FLOW_ROOM_CREATE: "flowRoomCreate",
   FLOW_WEB_TOKENS: "flowWebTokens",
+  // Video generation through the same batchexecute RPC, minted and posted INSIDE the Flow page
+  // (mode A). The old labs.google REST path refuses page-minted tokens now - see
+  // lib/flow-batchexecute.js.
+  FLOW_VIDEO_SUBMIT: "flowVideoSubmit",
+  FLOW_MEDIA_POLL: "flowMediaPoll",
 });
 
 export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
@@ -46,6 +51,8 @@ export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
   ACTION.PUBLISH_TIKTOK,
   ACTION.FLOW_ROOM_CREATE,
   ACTION.FLOW_WEB_TOKENS,
+  ACTION.FLOW_VIDEO_SUBMIT,
+  ACTION.FLOW_MEDIA_POLL,
 ]);
 
 export const PROVIDER = Object.freeze({

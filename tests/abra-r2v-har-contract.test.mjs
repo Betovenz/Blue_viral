@@ -28,8 +28,11 @@ test("runtime Abra path has no T2V/Start Image fallback", () => {
   assert.match(r2v, /"referenceImages": \[\{/);
   assert.match(r2v, /"imageUsageType": "IMAGE_USAGE_TYPE_ASSET"/);
   assert.doesNotMatch(r2v, /batchAsyncGenerateVideoStartImage|batchAsyncGenerateVideoText/);
-  assert.match(engine, /operation:\s*"start_reference_video"/);
-  assert.match(engine, /operation:\s*"poll_reference_video"/);
+  // Video generation moved off the REST adapter onto Flow's batchexecute RPC, minted and posted
+  // inside the Flow page (tests/flow-batchexecute.test.mjs). The engine no longer names the REST
+  // video operations at all; the adapter keeps them only for the image path's shared client.
+  assert.doesNotMatch(engine, /operation:\s*"start_reference_video"|operation:\s*"poll_reference_video"/);
+  assert.match(engine, /extensionCommand\("flowVideoSubmit"/);
   assert.match(runner, /VIDEO_GENERATION_MODE_REFERENCE_TO_VIDEO/);
   assert.match(runner, /sceneVideo\.referenceImageIds\?\.includes\(image\.mediaId\)/);
 });

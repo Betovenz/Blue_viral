@@ -81,3 +81,31 @@ test("the popup exposes the button and reports the outcome", () => {
   assert.match(background, /message\?\.type === POPUP_CLOSE_STALE_FLOW_TABS/);
   assert.match(background, /const POPUP_CLOSE_STALE_FLOW_TABS = "blueviral\.popup\.closeStaleFlowTabs";/);
 });
+
+test("every Flow tab resolve keeps exactly one Flow tab open, the Automate Tik way", async () => {
+  const background = await readFile(new URL("../Main Extension/src/background.js", import.meta.url), "utf8");
+  const ensure = background.slice(background.indexOf("async function ensureCharacterFlowTab("));
+  const body = ensure.slice(0, ensure.indexOf("\nasync function focusTab"));
+  // The tab already being driven wins and the rest close; with none, the newest survives.
+  assert.ok(body.includes("await closeOtherFlowTabs(current.id);"));
+  assert.ok(body.includes("const collapsed = await collapseFlowTabsToNewest();"));
+  // A tab created for the job also closes any duplicate that appeared while it loaded.
+  assert.ok(body.indexOf("const created = await creating;") < body.indexOf("await closeOtherFlowTabs(created.tabId);"));
+  // The old "leave every Flow tab open" policy and its discovery helper are gone.
+  assert.ok(!background.includes("deliberately LEFT OPEN"));
+  assert.ok(!background.includes("async function findCharacterFlowTab("));
+});
+
+test("a signed-out profile is sent to labs.google/fx to sign in, and the Bridge waits for it", async () => {
+  const background = await readFile(new URL("../Main Extension/src/background.js", import.meta.url), "utf8");
+  const characterFlow = await readFile(new URL("../bridge/character-flow.mjs", import.meta.url), "utf8");
+  const capture = background.slice(background.indexOf("async function captureFlowSession("), background.indexOf("async function captureGrokSession("));
+  // flow.google.com never mints the labs.google session-token; /fx is where a login lands.
+  assert.ok(background.includes('const LABS_CONNECT_URL = "https://labs.google/fx";'));
+  assert.ok(capture.includes("url: `${LABS_CONNECT_URL}?connect=${Date.now()}`, active: true"));
+  assert.ok(capture.includes("const deadline = Date.now() + LABS_SIGNIN_WAIT_MS;"));
+  assert.ok(capture.includes("labsTabOpened: true,"));
+  // The capture command's Bridge-side timeout outlasts the page load plus the sign-in wait.
+  const call = characterFlow.slice(characterFlow.indexOf("captured = await extensionCommand("));
+  assert.ok(call.slice(0, 200).includes("150_000"));
+});

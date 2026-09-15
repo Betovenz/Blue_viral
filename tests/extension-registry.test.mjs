@@ -259,7 +259,7 @@ test("an older released version inside the window still connects", () => {
   }, true);
   assert.equal(meta.version, older);
   assert.deepEqual(meta.missingCapabilities, []);
-  assert.deepEqual(meta.missingOptionalCapabilities, ["flowRoomCreate", "flowWebTokens"]);
+  assert.deepEqual(meta.missingOptionalCapabilities, ["flowRoomCreate", "flowWebTokens", "flowVideoSubmit", "flowMediaPoll"]);
 });
 
 test("every version this machine has actually run is inside the window", () => {

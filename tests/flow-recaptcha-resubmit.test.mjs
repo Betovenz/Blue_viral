@@ -39,23 +39,24 @@ test("the reCAPTCHA branch is checked before the resubmit-blocked guard", () => 
   assert.ok(acceptedAt > 0 && acceptedAt < recaptchaAt, "accepted-checkpoint guard stays ahead");
 });
 
-test("a definitive video failure resubmits with a different seed", () => {
-  // Flow's audio-generation failure comes back as a definitive MEDIA_GENERATION_STATUS_FAILED.
-  // Resubmitting the identical prompt + start image + seed reproduces it every time, so the
-  // in-room retries and then whole fresh rooms were all spent on the same refused request.
+test("a definitive video failure clears the checkpoint and submits a fresh batchexecute job", () => {
+  // Flow's audio-generation failure comes back as a definitive MEDIA_GENERATION_STATUS_FAILED
+  // (now raised by pollVideoInFlowPage from the jwpduf status). The stale checkpoint can never
+  // resolve differently on repoll, so it is dropped and execute() runs again - which for video
+  // is a new flowVideoSubmit. The batchexecute envelope carries no seed (the REST path had to
+  // rotate one by hand), so Flow varies the attempt itself and images keep the runner's seed.
   // Anchor on the branch CONDITION, not on any mention of the status - a comment elsewhere
   // that names it would otherwise slice from the wrong place.
   const branchStart = engine.indexOf("if (acceptedCheckpoint && /MEDIA_GENERATION_STATUS_FAILED/");
   assert.ok(branchStart > 0, "the definitive-failure branch must exist");
   const branch = engine.slice(branchStart);
-  const rotate = branch.indexOf('if (mediaType === "video") resubmitSeed =');
+  const clear = branch.indexOf("acceptedCheckpoint = null;");
   const rerun = branch.indexOf("raw = await execute();");
-  assert.ok(rotate > 0, "the video seed must be rotated before the resubmit");
-  assert.ok(rotate < rerun, "the new seed must be set BEFORE re-executing");
-  // Images keep the runner's pinned seed.
-  assert.ok(!/if \(mediaType === "image"\) resubmitSeed/.test(engine));
-  // And the payload has to actually read the override.
-  assert.match(engine, /seed: resubmitSeed \?\? \(Number\.isInteger/);
+  assert.ok(clear > 0 && clear < rerun, "the checkpoint must be cleared BEFORE re-executing");
+  assert.doesNotMatch(engine, /resubmitSeed/);
+  assert.match(engine, /MEDIA_GENERATION_STATUS_FAILED: Flow reported status/);
+  // The image payload still carries the runner's pinned seed.
+  assert.match(engine, /seed: Number\.isInteger\(Number\(input\.seed\)\) \? Number\(input\.seed\) : undefined,/);
 });
 
 test("the audio failure preference is overridable rather than hard-coded", async () => {

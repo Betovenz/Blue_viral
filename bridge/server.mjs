@@ -77,7 +77,7 @@ const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_TIKTOK_UPLOAD_BYTES = 512 * 1024 * 1024;
 const ALLOWED_ACTIONS = new Set([
   "ping", "status", "ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "generateGrok", "scanTikTokProfile", "publishTikTok",
-  "flowRoomCreate", "flowWebTokens",
+  "flowRoomCreate", "flowWebTokens", "flowVideoSubmit", "flowMediaPoll",
 ]);
 const ALLOWED_PROVIDERS = new Set(["google_flow", "grok", "tiktok"]);
 const CONFIGURED_APP_PORT = Number(process.env.BLUE_VIRAL_APP_URL?.match(/:(\d+)$/)?.[1] || process.env.PORT || 3000) || 3000;
@@ -340,7 +340,7 @@ function dispatchCommand(socket, action, data, timeoutMs, role = MAIN_EXTENSION_
 
 async function command(action, data = {}, timeoutMs = 10_000, installId = "", options = {}) {
   if (!ALLOWED_ACTIONS.has(action)) throw new Error("action is not allowed");
-  if (["ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider"].includes(action)
+  if (["ensureFlowTab", "harvestLabs", "mintCaptcha", "refreshCaptcha", "connectProvider", "flowVideoSubmit", "flowMediaPoll"].includes(action)
     && !ALLOWED_PROVIDERS.has(data.provider)) throw new Error("provider is not allowed");
   const graceMs = Math.max(1, Number(options.reconnectGraceMs || EXTENSION_RECONNECT_GRACE_MS));
   const isTikTokAction = action === "scanTikTokProfile"
@@ -380,6 +380,13 @@ async function command(action, data = {}, timeoutMs = 10_000, installId = "", op
       selected = resolveExtension(installId, { role });
       if (!selected) throw error;
     }
+  }
+  // Actions beyond the baseline are optional for an older but still-supported build. The
+  // Extension has no reply for an action it does not know, so sending one would only wait out
+  // the whole command timeout; refuse it here with the reason the operator can act on.
+  const advertised = selected.meta?.capabilities;
+  if (Array.isArray(advertised) && advertised.length && !advertised.includes(action)) {
+    throw new Error(`Extension ที่โหลดอยู่ (${selected.meta?.version || "?"}) ยังไม่มีคำสั่ง ${action} — reload Extension จาก build ล่าสุดก่อน`);
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {

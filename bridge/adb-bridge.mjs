@@ -34,6 +34,11 @@ import {
   DEFAULT_ADB_SERVER_PORT, isValidDeviceId, makeAdbDeviceId, resolveAdbTarget,
 } from "./adb-automation/adb-target.mjs";
 import { adbBuffer } from "./adb-automation/adb-exec.mjs";
+import { importDeviceRegistry, listDeviceRegistry, removeDeviceRegistryEntry, saveDeviceRegistry } from "./device-registry-store.mjs";
+import { readAutoReactSettings, saveAutoReactSettings } from "./auto-react-store.mjs";
+import {
+  autoReactSnapshot, planAutoReact, replaceDeviceMedia, startAutoReact, stopAutoReact, unpostedLibrary,
+} from "./adb-automation/auto-react-runner.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -120,7 +125,7 @@ function withCors(req, res) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
   }
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 }
 
@@ -266,6 +271,41 @@ async function listFolderMedia(folderPath, { includeImages = false } = {}) {
 // from run-service.mjs's isDeviceRunning(), not tracked separately, so it can never drift
 // from what's actually executing.
 const deviceStartedAt = new Map();
+
+// Live scan + Device Manager registry, in start order (order number, then serial). The Dashboard
+// polls this every few seconds, and `adb devices` across two servers is not free, so the scan is
+// reused for a short window.
+let deviceScanCache = { at: 0, promise: null };
+async function autoReactDevices() {
+  if (Date.now() - deviceScanCache.at > 4_000 || !deviceScanCache.promise) {
+    deviceScanCache = { at: Date.now(), promise: listDevices().catch(() => []) };
+  }
+  const scanned = await deviceScanCache.promise;
+  const registry = listDeviceRegistry().devices;
+  const byUdid = new Map(scanned.map((device) => [device.udid || device.serial, device]));
+  const known = new Set([...scanned.map((device) => device.serial), ...Object.keys(registry)]);
+  const rows = [];
+  for (const serial of known) {
+    const live = scanned.find((device) => device.serial === serial) || byUdid.get(serial) || null;
+    const entry = registry[serial] || registry[live?.udid] || null;
+    rows.push({
+      serial: live?.serial || serial,
+      udid: live?.udid || serial,
+      model: live?.model || null,
+      name: entry?.nickname || live?.model || "",
+      career: entry?.career || "",
+      gender: entry?.gender || "",
+      orderNumber: entry?.orderNumber ?? null,
+      online: live?.state === "device",
+      state: live?.state || "offline",
+      eligible: Boolean(entry?.authorized && entry?.shownOnPost),
+    });
+  }
+  return rows.sort((left, right) => (
+    (left.orderNumber ?? Number.MAX_SAFE_INTEGER) - (right.orderNumber ?? Number.MAX_SAFE_INTEGER)
+    || left.serial.localeCompare(right.serial)
+  ));
+}
 
 function getDeviceRunState(deviceId) {
   return { running: isDeviceRunning(deviceId), startedAt: deviceStartedAt.get(deviceId) || null };
@@ -602,6 +642,102 @@ const server = http.createServer(async (req, res) => {
       }
       events.sort((a, b) => String(b.postedAt || "").localeCompare(String(a.postedAt || "")));
       sendJson(res, 200, { ok: true, events });
+      return;
+    }
+
+    // ---- Device registry (Device Manager) -----------------------------------------------
+    // Nickname / career / gender / authorization per phone, on disk next to the other stores.
+    // Served from THIS bridge rather than the Extension bridge because this is the process that
+    // consumes it (Auto React, /tiktok-adb) and the one that is up whenever phones are in use -
+    // a write that only reached the Extension bridge was lost every time that one was offline,
+    // leaving Device Manager showing an authorized phone the Dashboard could not see.
+    if (req.method === "GET" && url.pathname === "/device-registry") {
+      sendJson(res, 200, { ok: true, data: listDeviceRegistry() });
+      return;
+    }
+    if (req.method === "PUT" && url.pathname === "/device-registry") {
+      const input = await readJsonBody(req).catch(() => ({}));
+      try {
+        const entry = saveDeviceRegistry(String(input.serial || ""), input.entry && typeof input.entry === "object" ? input.entry : {});
+        sendJson(res, 200, { ok: true, data: { entry } });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: String(error?.message || error) });
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/device-registry/import") {
+      const input = await readJsonBody(req).catch(() => ({}));
+      sendJson(res, 200, { ok: true, data: importDeviceRegistry(input.devices && typeof input.devices === "object" ? input.devices : {}) });
+      return;
+    }
+    if (req.method === "DELETE" && url.pathname === "/device-registry") {
+      sendJson(res, 200, { ok: true, data: { removed: removeDeviceRegistryEntry(url.searchParams.get("serial") || "") } });
+      return;
+    }
+
+    // ---- Auto React (Dashboard) ---------------------------------------------------------
+    // One button drives every online phone through Post -> F1 -> F2 loops. The runner lives in
+    // adb-automation/auto-react-runner.mjs; these routes only translate HTTP to it and merge the
+    // live device scan with the Device Manager registry so the page gets names/careers.
+    if (req.method === "GET" && url.pathname === "/auto-react") {
+      const devices = await autoReactDevices();
+      sendJson(res, 200, { ok: true, settings: readAutoReactSettings(), run: autoReactSnapshot(), devices });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/auto-react/settings") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      sendJson(res, 200, { ok: true, settings: saveAutoReactSettings(body) });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/auto-react/library") {
+      const appBaseUrl = String(url.searchParams.get("appBaseUrl") || "").replace(/\/$/, "");
+      if (!appBaseUrl) { sendJson(res, 400, { ok: false, error: "appBaseUrl is required" }); return; }
+      try {
+        sendJson(res, 200, { ok: true, clips: await unpostedLibrary(appBaseUrl) });
+      } catch (error) {
+        sendJson(res, 200, { ok: false, error: String(error?.message || error) });
+      }
+      return;
+    }
+    if (req.method === "POST" && (url.pathname === "/auto-react/preview" || url.pathname === "/auto-react/start")) {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const clipsPerDevice = Math.min(50, Math.max(1, Math.trunc(Number(body.clipsPerDevice) || 0)));
+      const intervalMinutes = Math.min(24 * 60, Math.max(1, Math.trunc(Number(body.intervalMinutes) || 0)));
+      const appBaseUrl = String(body.appBaseUrl || "").replace(/\/$/, "");
+      if (!appBaseUrl) { sendJson(res, 400, { ok: false, error: "appBaseUrl is required so the bridge can fetch Results" }); return; }
+      const eligible = (await autoReactDevices()).filter((device) => device.eligible);
+      try {
+        if (url.pathname === "/auto-react/preview") {
+          const plan = await planAutoReact({ clipsPerDevice, appBaseUrl, devices: eligible.filter((device) => device.online) });
+          sendJson(res, 200, { ok: true, plan, offline: eligible.filter((device) => !device.online).map((device) => device.serial) });
+          return;
+        }
+        const run = await startAutoReact({
+          clipsPerDevice, intervalMinutes, appBaseUrl, devices: eligible, settings: readAutoReactSettings(),
+          onLog: (deviceId, message) => { if (deviceId !== "*") pushDeviceLog(deviceId, message); else console.warn(`[adb-bridge] Auto React: ${message}`); },
+        });
+        sendJson(res, 200, { ok: true, run });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: String(error?.message || error) });
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/auto-react/stop") {
+      const run = stopAutoReact();
+      for (const serial of run?.order || []) pushDeviceLog(serial, "Auto React: ได้รับคำสั่งหยุด — กำลังหยุดที่ขั้นตอนปัจจุบัน");
+      sendJson(res, 200, { ok: true, run });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/auto-react/device-media") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const deviceId = String(body.deviceId || "").trim();
+      const clips = Array.isArray(body.clips) ? body.clips.filter((clip) => clip && typeof clip.id === "string").slice(0, 200) : [];
+      if (!isValidSerial(deviceId)) { sendJson(res, 400, { ok: false, error: "invalid deviceId" }); return; }
+      try {
+        sendJson(res, 200, { ok: true, device: replaceDeviceMedia(deviceId, clips) });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: String(error?.message || error) });
+      }
       return;
     }
 

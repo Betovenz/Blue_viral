@@ -1,17 +1,28 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertStoryboardVideoCompatibility, isReferenceToVideoModel, resolveVideoConfig } from "../lib/pipeline/video-models.js";
 import { assertFlowImageModel, FLOW_IMAGE_MODEL } from "../lib/pipeline/flow-image-model.js";
+import {
+  createProject, forgetFlowSession, generateImage, getCredits, openFlowSession, pollImageResult, resolveMediaUrl, uploadReferenceImage,
+} from "./flow-rest-client.mjs";
 
 const SITE_KEY = "6LdsFiUsAAAAAIjVDZcuLhaHiDn5nnHVXVRQGeMV";
+// The Flow app polls jwpduf every ~3.6 s; the old REST poll allowed 20 minutes for a video.
+const FLOW_VIDEO_POLL_INTERVAL_MS = 4_000;
+const FLOW_VIDEO_POLL_TIMEOUT_MS = 20 * 60_000;
+const FLOW_VIDEO_NOT_FOUND_GRACE_POLLS = 5;
+// A status check that fails at the Extension (tab busy, socket blip) is retried rather than
+// treated as a verdict on the video; only this many in a row give up on the checkpoint.
+const FLOW_VIDEO_POLL_MAX_CONSECUTIVE_ERRORS = 5;
+// Flow's "too much traffic" flag is a verdict on the account, not the token: re-minting straight
+// away only earns the same answer. Automate Tik waits this long before its refresh and that holds.
+const FLOW_TRAFFIC_FLAG_COOLDOWN_MS = 45_000;
 const BRIDGE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(BRIDGE_DIR, "..");
 const PACKAGED_FLOW_MEDIA_ROOT = path.join(PROJECT_ROOT, "flow-media-runtime");
 const FLOW_MEDIA_ROOT = path.resolve(process.env.BLUE_VIRAL_FLOW_REFERENCE_ROOT
   || (fs.existsSync(PACKAGED_FLOW_MEDIA_ROOT) ? PACKAGED_FLOW_MEDIA_ROOT : "C:/Users/Blue/Documents/AutoGT Pro"));
-const FLOW_SCRIPT = path.join(BRIDGE_DIR, "flow-direct-adapter.py");
 const MEDIA_CORE_JS = path.join(FLOW_MEDIA_ROOT, "lib", "media-core", "media-core.js");
 const MEDIA_CORE_WASM = path.join(FLOW_MEDIA_ROOT, "lib", "media-core", "media-core.wasm");
 const FLOW_HOSTS = new Set(["flow-content.google"]);
@@ -168,63 +179,6 @@ async function downloadMedia(mediaUrl, mediaType, jobId, mediaDir, mediaBaseUrl,
   };
 }
 
-function runPython(payload, signal) {
-  if (!fs.existsSync(FLOW_SCRIPT)) return Promise.reject(new Error("External Flow media reference is unavailable"));
-  const localPython311 = path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python311", "python.exe");
-  let packagedArgs = [];
-  try {
-    const parsed = JSON.parse(process.env.BLUE_VIRAL_FLOW_ADAPTER_ARGS_JSON || "[]");
-    if (Array.isArray(parsed) && parsed.every((value) => typeof value === "string")) packagedArgs = parsed;
-  } catch {
-    packagedArgs = [];
-  }
-  const packagedExecutable = String(process.env.BLUE_VIRAL_FLOW_ADAPTER_EXECUTABLE || "").trim();
-  const candidates = [
-    ...(packagedExecutable ? [{ cmd: packagedExecutable, args: packagedArgs.length ? packagedArgs : ["--flow-adapter"] }] : []),
-    ...(fs.existsSync(localPython311) ? [{ cmd: localPython311, args: [FLOW_SCRIPT] }] : []),
-    { cmd: "py", args: ["-3.11", FLOW_SCRIPT] },
-    { cmd: "python", args: [FLOW_SCRIPT] },
-  ];
-  return new Promise((resolve, reject) => {
-    let index = 0;
-    const attempt = (previous) => {
-      if (index >= candidates.length) return reject(previous || new Error("Python 3.11 is unavailable"));
-      const candidate = candidates[index++];
-      const child = spawn(candidate.cmd, candidate.args, { cwd: FLOW_MEDIA_ROOT, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" } });
-      let stdout = "";
-      let stderr = "";
-      let settled = false;
-      const timeout = setTimeout(() => child.kill(), 360_000);
-      const abort = () => child.kill();
-      signal.addEventListener("abort", abort, { once: true });
-      child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-      child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
-      child.on("error", (error) => {
-        clearTimeout(timeout); signal.removeEventListener("abort", abort);
-        if (!settled) { settled = true; attempt(error); }
-      });
-      child.on("close", (code) => {
-        clearTimeout(timeout); signal.removeEventListener("abort", abort);
-        if (settled) return;
-        settled = true;
-        if (signal.aborted) return reject(new Error("Queue runner stopped"));
-        let parsed;
-        try { parsed = JSON.parse(stdout.trim() || "{}"); } catch { return reject(new Error("Flow backend returned invalid JSON")); }
-        if (code !== 0 || parsed.ok === false) {
-          const error = new Error(cleanError(parsed.error || stderr || `Flow backend exited ${code}`));
-          error.code = typeof parsed.code === "string" ? parsed.code : "FLOW_BACKEND_FAILED";
-          error.safeToRetry = parsed.safeToRetry === true;
-          error.submitState = parsed.submitState === "before_http_submit" ? parsed.submitState : "unknown";
-          return reject(error);
-        }
-        resolve(parsed);
-      });
-      child.stdin.end(JSON.stringify(payload));
-    };
-    attempt();
-  });
-}
-
 async function directAccountContext(context) {
   if (typeof context.accountProvider !== "function") throw new Error("Flow account provider is unavailable");
   const account = await context.accountProvider(context.signal);
@@ -238,14 +192,6 @@ async function directAccountContext(context) {
   );
   if (!ensured?.ok) throw new Error("Extension could not open the Flow tab for the selected account");
   return account;
-}
-
-function sessionPayload(account) {
-  return {
-    source: "google_labs",
-    cookie: account.flowCookie || account.cookie || "",
-    cookieInject: account.flowCookieInject || account.flowCookie || account.cookie || "",
-  };
 }
 
 function sleep(milliseconds, signal) {
@@ -286,18 +232,15 @@ export async function createFlowProject(context, projectTitle) {
   const account = await directAccountContext(context);
   await throttleCreateProject(context.signal);
   const title = (typeof projectTitle === "string" ? projectTitle.trim() : "").slice(0, 200) || "Blue Viral";
-  const raw = await runPython({
-    operation: "create_project",
-    ...sessionPayload(account),
-    options: { title },
-  }, context.signal);
-  return { projectId: requireText(raw.projectId, "Flow projectId"), accountInstallId: account.installId };
+  const session = await openFlowSession(account, context.signal);
+  const projectId = await createProject(session.cookieHeader, title, context.signal);
+  return { projectId: requireText(projectId, "Flow projectId"), accountInstallId: account.installId };
 }
 
 export async function probeFlowSession(account, signal = AbortSignal.timeout(60_000)) {
   if (!account?.installId) throw new Error("Flow account is not bound to a Chrome profile");
-  const raw = await runPython({ operation: "probe_session", ...sessionPayload(account) }, signal);
-  if (raw.authenticated !== true) throw new Error("Google Flow Direct API session is not authenticated");
+  // A session is authenticated when labs.google hands back an access token for the cookie.
+  await openFlowSession(account, signal, { force: true });
   return { authenticated: true, accountInstallId: account.installId };
 }
 
@@ -310,7 +253,8 @@ export async function getFlowCreditStatus(account, signal = AbortSignal.timeout(
   if (!account?.installId) throw new Error("Flow account is not bound to a Chrome profile");
   let raw;
   try {
-    raw = await runPython({ operation: "get_credits", ...sessionPayload(account) }, signal);
+    const session = await openFlowSession(account, signal);
+    raw = await getCredits(session.accessToken, signal);
   } catch (error) {
     if (/FLOW_CREDIT_SESSION_EXPIRED/i.test(String(error?.message || ""))) {
       error.code = "FLOW_CREDIT_SESSION_EXPIRED";
@@ -347,14 +291,11 @@ export async function uploadFlowReference(input, context) {
   const projectId = requireText(input.projectId, "projectId");
   const referenceImage = requireText(input.referenceImage, "Character reference image");
   const account = await directAccountContext(context);
-  const raw = await runPython({
-    operation: "upload_reference",
-    ...sessionPayload(account),
-    options: { projectId, referenceImage },
-  }, context.signal);
+  const session = await openFlowSession(account, context.signal);
+  const mediaId = await uploadReferenceImage(session.accessToken, projectId, referenceImage, context.signal);
   return {
-    projectId: requireText(raw.projectId, "Flow projectId"),
-    mediaId: requireText(raw.mediaId, "Character reference mediaId"),
+    projectId,
+    mediaId: requireText(mediaId, "Character reference mediaId"),
     sourceImageUrl: referenceImage,
     accountInstallId: account.installId,
   };
@@ -385,84 +326,121 @@ export async function generateFlowMedia(input, context) {
   if (typeof context.accountProvider !== "function") throw new Error("Flow account provider is unavailable");
   let account = await context.accountProvider(context.signal);
   let acceptedCheckpoint = input.acceptedCheckpoint?.pendingMediaName
-    && (mediaType === "image" || (mediaType === "video" && isReferenceToVideoModel(video?.videoModel)))
+    && (mediaType === "image" || mediaType === "video")
     ? { ...input.acceptedCheckpoint }
     : null;
   let acceptedNotified = false;
   let directAttemptStarted = false;
-  // Set only when a definitive provider-side failure forces a resubmit; see the
-  // MEDIA_GENERATION_STATUS_FAILED branch below for why the seed has to move.
-  let resubmitSeed = null;
-  const invokeDirectApi = (payload) => {
-    directAttemptStarted = true;
-    return runPython(payload, context.signal);
-  };
   const captchaAction = mediaType === "image" ? "IMAGE_GENERATION" : "VIDEO_GENERATION";
+  // Both image and video helpers live outside execute(), so the Extension command options
+  // must share this function scope. Keeping this inside execute() made every video submit
+  // fail before reaching the Extension with `commandOptions is not defined`.
+  const commandOptions = { signal: context.signal, reconnectGraceMs: 45_000 };
   const execute = async () => {
     if (!account?.installId) throw new Error("Flow account is not bound to a Chrome profile");
-    const commandOptions = { signal: context.signal, reconnectGraceMs: 45_000 };
     // Pass the room: grecaptcha is only loaded by a Flow PROJECT page, never by the home page, so
     // the tab has to be parked on the room before anything tries to mint against it. The timeout
     // covers a reload plus the tab warm-up that parking can cost.
     const ensured = await context.extensionCommand("ensureFlowTab", { provider: "google_flow", projectId: input.projectId || "" }, 90_000, account.installId, commandOptions);
     if (!ensured?.ok) throw new Error("Extension could not open the Flow tab for the selected account");
-    const basePayload = {
-      source: "google_labs", mediaType, prompt,
-      cookie: account.flowCookie || account.cookie || "",
-      cookieInject: account.flowCookieInject || account.flowCookie || account.cookie || "",
-      options: {
-        projectId: input.projectId || "", startImageMediaId: input.startImageMediaId || "",
-        productImage: input.referenceImage || "", aspect: "portrait",
-        referenceImageIds: Array.isArray(input.referenceImageIds) ? input.referenceImageIds : [],
-        seed: resubmitSeed ?? (Number.isInteger(Number(input.seed)) ? Number(input.seed) : undefined),
-        imageModel: imageModel || FLOW_IMAGE_MODEL, videoModel: video?.videoModel || "veo_3_1_i2v_lite",
-        videoModelName: video?.videoModel || "veo_3_1_i2v_lite",
-        promptVideo: mediaType === "video" ? prompt : "",
-      },
-    };
-    if (acceptedCheckpoint) {
-      return invokeDirectApi({
-        ...basePayload,
-        operation: mediaType === "image" ? "poll_image" : "poll_reference_video",
-        options: { ...basePayload.options, ...acceptedCheckpoint },
-      });
-    }
+    if (mediaType === "video") return generateVideoInFlowPage();
+    // Images stay on the labs.google REST path (Automate Tik runs the same calls in production):
+    // mint in the room page, submit with the token, then resolve the media url by polling.
+    const session = await openFlowSession(account, context.signal);
+    if (acceptedCheckpoint) return pollImageInFlow(session, acceptedCheckpoint);
     const captcha = await context.extensionCommand("mintCaptcha", { provider: "google_flow", siteKey: SITE_KEY, captchaAction, projectId: input.projectId || "" }, 150_000, account.installId, commandOptions);
     if (!captcha?.token) throw new Error(`Extension did not mint ${captchaAction} reCAPTCHA`);
-    if (mediaType === "image") {
-      acceptedCheckpoint = await invokeDirectApi({
-        ...basePayload,
-        operation: "start_image",
-        imageCaptcha: captcha.token,
-      });
-      if (typeof input.onAccepted === "function") {
-        await input.onAccepted(acceptedCheckpoint);
-        acceptedNotified = true;
-      }
-      if (acceptedCheckpoint.mediaUrl) return acceptedCheckpoint;
-      return invokeDirectApi({
-        ...basePayload,
-        operation: "poll_image",
-        options: { ...basePayload.options, ...acceptedCheckpoint },
-      });
-    }
-    if (mediaType === "video" && isReferenceToVideoModel(video?.videoModel)) {
-      acceptedCheckpoint = await invokeDirectApi({
-        ...basePayload,
-        operation: "start_reference_video",
-        videoCaptcha: captcha.token,
-      });
-      if (typeof input.onAccepted === "function") await input.onAccepted(acceptedCheckpoint);
-      return invokeDirectApi({
-        ...basePayload,
-        operation: "poll_reference_video",
-        options: { ...basePayload.options, ...acceptedCheckpoint },
-      });
-    }
-    return invokeDirectApi({
-      ...basePayload,
-      ...(mediaType === "image" ? { imageCaptcha: captcha.token } : { videoCaptcha: captcha.token }),
+    const referenceImageIds = Array.isArray(input.referenceImageIds) ? input.referenceImageIds.map(String).filter(Boolean) : [];
+    directAttemptStarted = true;
+    const accepted = await generateImage({
+      accessToken: session.accessToken, projectId: input.projectId, recaptchaToken: captcha.token, prompt,
+      aspect: "portrait", model: imageModel || FLOW_IMAGE_MODEL, referenceMediaIds: referenceImageIds,
+      seed: Number.isInteger(Number(input.seed)) ? Number(input.seed) : undefined, signal: context.signal,
     });
+    acceptedCheckpoint = {
+      pendingMediaName: accepted.pendingMediaName, mediaId: accepted.mediaId, workflowId: accepted.workflowId,
+      projectId: input.projectId, referenceImageIds, seed: accepted.seed,
+      ...(accepted.url ? { mediaUrl: accepted.url } : {}),
+    };
+    if (typeof input.onAccepted === "function") {
+      await input.onAccepted(acceptedCheckpoint);
+      acceptedNotified = true;
+    }
+    if (acceptedCheckpoint.mediaUrl) return acceptedCheckpoint;
+    return pollImageInFlow(session, acceptedCheckpoint);
+  };
+
+  const pollImageInFlow = async (session, checkpoint) => {
+    const resolved = await pollImageResult({ cookieHeader: session.cookieHeader, checkpoint, signal: context.signal });
+    return {
+      mediaUrl: resolved.url, mediaId: checkpoint.mediaId || checkpoint.pendingMediaName, workflowId: checkpoint.workflowId || "",
+      projectId: checkpoint.projectId || input.projectId, referenceImageIds: checkpoint.referenceImageIds || [], seed: checkpoint.seed,
+    };
+  };
+
+  // Video goes through the Flow page itself. The Extension mints the reCAPTCHA token and posts
+  // the batchexecute submit (rpc MZZa6b / eb1hJf) from the same origin within milliseconds,
+  // exactly as the app does; status is then read with the same jwpduf/as29s polls the app
+  // uses. The labs.google REST path this replaced refused page-minted tokens once Flow moved
+  // generation to batchexecute: "reCAPTCHA evaluation failed / PUBLIC_ERROR_UNUSUAL_ACTIVITY".
+  const generateVideoInFlowPage = async () => {
+    const mode = isReferenceToVideoModel(video.videoModel) ? "reference" : "startImage";
+    if (!acceptedCheckpoint) {
+      const submitted = await context.extensionCommand("flowVideoSubmit", {
+        provider: "google_flow", siteKey: SITE_KEY, captchaAction, projectId: input.projectId,
+        prompt, mediaId: input.startImageMediaId, videoModel: video.videoModel, mode,
+      }, 150_000, account.installId, commandOptions);
+      if (!submitted?.ok || !submitted.mediaId) throw new Error("Extension did not submit the Flow video");
+      // Flow has accepted the job and will bill it: from here on it is reconciled, never resent.
+      directAttemptStarted = true;
+      acceptedCheckpoint = {
+        pendingMediaName: submitted.mediaId, mediaId: submitted.mediaId, workflowId: String(submitted.workflowId || ""),
+        projectId: input.projectId, startImageMediaId: input.startImageMediaId, referenceImageIds: [input.startImageMediaId],
+        videoModel: video.videoModel,
+        videoGenerationMode: mode === "reference" ? "VIDEO_GENERATION_MODE_REFERENCE_TO_VIDEO" : "VIDEO_GENERATION_MODE_START_IMAGE",
+        seed: Number.isInteger(Number(input.seed)) ? Number(input.seed) : undefined,
+      };
+      if (typeof input.onAccepted === "function") await input.onAccepted(acceptedCheckpoint);
+    }
+    return pollVideoInFlowPage(acceptedCheckpoint);
+  };
+
+  const pollVideoInFlowPage = async (checkpoint) => {
+    const deadline = Date.now() + FLOW_VIDEO_POLL_TIMEOUT_MS;
+    let notFoundPolls = 0;
+    let consecutiveErrors = 0;
+    for (;;) {
+      let entry;
+      try {
+        const polled = await context.extensionCommand("flowMediaPoll", {
+          provider: "google_flow", projectId: checkpoint.projectId || input.projectId || "", mediaIds: [checkpoint.pendingMediaName],
+        }, 60_000, account.installId, commandOptions);
+        entry = polled?.media?.find((candidate) => candidate.mediaId === checkpoint.pendingMediaName);
+        consecutiveErrors = 0;
+      } catch (error) {
+        if (context.signal.aborted) throw error;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= FLOW_VIDEO_POLL_MAX_CONSECUTIVE_ERRORS) throw error;
+        await sleep(FLOW_VIDEO_POLL_INTERVAL_MS, context.signal);
+        continue;
+      }
+      if (entry?.status === "completed" && entry.url) {
+        return {
+          mediaUrl: entry.url, mediaId: entry.mediaId, workflowId: entry.workflowId || checkpoint.workflowId || "",
+          projectId: entry.projectId || checkpoint.projectId, referenceImageIds: checkpoint.referenceImageIds,
+          videoGenerationMode: checkpoint.videoGenerationMode, seed: checkpoint.seed,
+        };
+      }
+      // "Media not found" arrives once or twice right after a submit, before the id is
+      // registered; the app tolerates it and so does this. Persisting past that is a failure.
+      if (entry?.status === "indexing" && notFoundPolls < FLOW_VIDEO_NOT_FOUND_GRACE_POLLS) {
+        notFoundPolls += 1;
+      } else if (entry?.status === "failed" || entry?.status === "indexing") {
+        throw new Error(`MEDIA_GENERATION_STATUS_FAILED: Flow reported status ${entry.statusCode ?? "?"} for ${entry.mediaId}${entry.error ? ` (${entry.error.message})` : ""}`);
+      }
+      if (Date.now() > deadline) throw new Error(`Flow video ${checkpoint.pendingMediaName} did not finish within ${FLOW_VIDEO_POLL_TIMEOUT_MS / 60_000} minutes`);
+      await sleep(FLOW_VIDEO_POLL_INTERVAL_MS, context.signal);
+    }
   };
   let raw;
   try {
@@ -483,16 +461,9 @@ export async function generateFlowMedia(input, context) {
       // every future retry against a permanently dead operation.
       acceptedCheckpoint = null;
       directAttemptStarted = false;
-      // ...and move the SEED for video. A definitive failure means Flow evaluated this exact
-      // request and refused it - resubmitting the identical prompt, start image and seed just
-      // reproduces the same refusal. Flow's own audio-generation failure ("สร้างเสียงไม่สำเร็จ",
-      // billed as free) is the common case, and with a fixed seed it burned all nine in-room
-      // retries and then fresh rooms, every attempt failing identically.
-      //
-      // Images keep their seed: a storyboard's likeness comes from the referenced character
-      // media, but the seed is what the runner pins for reproducibility, so it is not ours to
-      // change here. A video's identity comes from its start image, so its seed is free to move.
-      if (mediaType === "video") resubmitSeed = Math.floor(Math.random() * 1_000_000);
+      // A video resubmit is a fresh batchexecute job: that envelope carries no seed, so Flow
+      // varies the attempt itself (the old REST path had to move the seed by hand to stop an
+      // identical request failing identically). Images keep their seed - the runner pins it.
       raw = await execute();
     } else if (acceptedCheckpoint) {
       throw new Error(`Accepted Flow generation must be reconciled before resubmit: ${message}`);
@@ -512,6 +483,9 @@ export async function generateFlowMedia(input, context) {
       // directAttemptStarted is cleared so the resubmit below is judged on its own outcome rather
       // than inheriting this attempt's.
       directAttemptStarted = false;
+      if (/UNUSUAL_ACTIVITY_TOO_MUCH_TRAFFIC|too much traffic/i.test(message)) {
+        await sleep(FLOW_TRAFFIC_FLAG_COOLDOWN_MS, context.signal);
+      }
       await context.extensionCommand("refreshCaptcha", { provider: "google_flow", projectId: input.projectId || "" }, 150_000, account.installId, { signal: context.signal, reconnectGraceMs: 45_000 });
       raw = await execute();
     } else if (directAttemptStarted && mediaType === "image" && input.allowUncheckpointedImageResubmit === true) {
@@ -525,6 +499,7 @@ export async function generateFlowMedia(input, context) {
       await context.extensionCommand("refreshCaptcha", { provider: "google_flow", projectId: input.projectId || "" }, 150_000, account.installId, { signal: context.signal, reconnectGraceMs: 45_000 });
       raw = await execute();
     } else if (/unauthori[sz]ed|login|session|access token|\b401\b/i.test(message) && typeof context.refreshAccount === "function") {
+      forgetFlowSession(account);
       account = await context.refreshAccount(account.installId);
       raw = await execute();
     } else if (/\b429\b|rate limit|resource_exhausted/i.test(message)) {
@@ -534,10 +509,18 @@ export async function generateFlowMedia(input, context) {
       throw error;
     }
   }
-  const mediaUrl = requireText(raw.mediaUrl, "Flow media URL");
+  let mediaUrl = requireText(raw.mediaUrl, "Flow media URL");
   const mediaId = requireText(raw.mediaId, "Flow mediaId");
   if (mediaType === "image") requireText(raw.projectId, "Flow projectId");
   if (mediaType === "video") requireText(raw.workflowId, "Flow workflowId");
+  // as29s can return a completed video's JPEG thumbnail before its MP4 URL in the
+  // same record. Older/currently-running Extension workers may therefore hand us
+  // /image/... here. Resolve the accepted media id through Flow's exact redirect
+  // endpoint instead of retrying the thumbnail or, worse, resubmitting generation.
+  if (mediaType === "video" && !/\/video\//i.test(new URL(mediaUrl).pathname)) {
+    const session = await openFlowSession(account, context.signal);
+    mediaUrl = requireText(await resolveMediaUrl(session.cookieHeader, mediaId, context.signal), "Flow video URL");
+  }
   if (mediaType === "image" && !acceptedNotified && typeof input.onAccepted === "function") {
     await input.onAccepted({ mediaId, projectId: String(raw.projectId || input.projectId || ""), referenceImageIds: raw.referenceImageIds || [], seed: Number.isInteger(Number(raw.seed ?? input.seed)) ? Number(raw.seed ?? input.seed) : undefined });
   }

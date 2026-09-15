@@ -7,6 +7,7 @@ import { inputTextByAppiumUnicodeIme } from "../text-input.mjs";
 import { ui2Exists, ui2ExistsAny, ui2Find } from "../ui2.mjs";
 import { dumpXml, extractNodes, findBestNode } from "../ui-xml.mjs";
 import { TIKTOK_PKG } from "../constants.mjs";
+import { skipSponsoredClips } from "../feed-ad.mjs";
 
 // Every chain identifies its target ONLY by the app's own text / content-desc + class.
 // No coordinates (screens differ in size, and a "tapRatio" step reports success whatever it
@@ -385,7 +386,9 @@ async function warmupFirstClipProfileSwipe(deviceId) {
   return goNextClip(deviceId);
 }
 
-export async function doLoop(deviceId, cfg = {}, { log = () => {} } = {}) {
+// onFollow(count) fires after every successful follow so a caller can show live progress
+// (the Auto React Dashboard's "F1 12/30") instead of learning the total only at the end.
+export async function doLoop(deviceId, cfg = {}, { log = () => {}, onFollow = () => {} } = {}) {
   const totalChecks = Math.max(1, Number(cfg.loops) || 1);
   let checked = 0;
   let followSuccess = 0;
@@ -398,10 +401,18 @@ export async function doLoop(deviceId, cfg = {}, { log = () => {} } = {}) {
     checked += 1;
     log(`F1 loop: round ${checked}/${totalChecks}`);
 
+    // A sponsored clip's "profile" is a brand page - never open or follow it. Swipe past any
+    // ad(s) first so the follow below lands on a real creator.
+    await skipSponsoredClips(deviceId, { log });
+    if (isStopRequested(deviceId)) break;
+
     if (!(await openProfileFromVideo(deviceId))) break;
 
     const followed = await tapFollowFromProfile(deviceId, log);
-    if (followed) followSuccess += 1;
+    if (followed) {
+      followSuccess += 1;
+      try { onFollow(followSuccess); } catch { /* progress reporting must never break the loop */ }
+    }
     if (!(await sleepWithStop(deviceId, cfg.followAfterTapDelayMs ?? 500))) break;
 
     // Was `if (!(await returnToVideoFromProfile(deviceId))) break;` — a failed "back" tap

@@ -187,17 +187,16 @@ async function runSequence(deviceId, cfg, selectedMediaOrder, appBaseUrl, log) {
   if (cfg.runF2) await runF2Once(deviceId, cfg, log);
 }
 
-// Fire-and-forget: caller (bridge/adb-bridge.mjs) tracks completion via isDeviceRunning().
-export function startDeviceRun(deviceId, cfg, {
-  selectedMediaOrder = [], appBaseUrl, cohort = null, onLog = () => {},
-} = {}) {
+// Claims the device for one task: registers it as running (so Start on the /tiktok-adb page and
+// a second Auto React cannot double-drive the same phone), routes Stop to it, and releases the
+// UiAutomator2 session when the task ends. The task receives a `log` that never throws.
+// Fire-and-forget: callers track completion via isDeviceRunning().
+export function runDeviceTask(deviceId, task, { onLog = () => {} } = {}) {
   if (activeRuns.has(deviceId)) throw new Error(`Device ${deviceId} is already running`);
   clearStop(deviceId);
   const log = (message) => { try { onLog(message); } catch { /* logging must never crash the run */ } };
-  const promise = (async () => {
-    if (cohort) await cohort.prepare(deviceId, () => getUi2Driver(deviceId), log);
-    return runSequence(deviceId, cfg, selectedMediaOrder, appBaseUrl, log);
-  })()
+  const promise = Promise.resolve()
+    .then(() => task(log))
     .catch((error) => log(`เกิดข้อผิดพลาด — ${error instanceof Error ? error.message : String(error)}`))
     .finally(() => {
       // Publish the terminal run state BEFORE waiting for Appium cleanup. The UI polls this
@@ -212,3 +211,14 @@ export function startDeviceRun(deviceId, cfg, {
   activeRuns.set(deviceId, { startedAt: new Date().toISOString(), promise });
   return { startedAt: activeRuns.get(deviceId).startedAt };
 }
+
+export function startDeviceRun(deviceId, cfg, {
+  selectedMediaOrder = [], appBaseUrl, cohort = null, onLog = () => {},
+} = {}) {
+  return runDeviceTask(deviceId, async (log) => {
+    if (cohort) await cohort.prepare(deviceId, () => getUi2Driver(deviceId), log);
+    return runSequence(deviceId, cfg, selectedMediaOrder, appBaseUrl, log);
+  }, { onLog });
+}
+
+export { prepareTikTokFlow };

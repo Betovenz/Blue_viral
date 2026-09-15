@@ -1,5 +1,5 @@
-import DashboardClient from "./dashboard-client";
+import AutoReactClient from "./auto-react/auto-react-client";
 
 export default function DashboardPage() {
-  return <DashboardClient />;
+  return <AutoReactClient />;
 }

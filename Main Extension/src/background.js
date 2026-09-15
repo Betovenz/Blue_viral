@@ -1,5 +1,9 @@
 import { ReconnectingWS } from "./lib/ws-client.js";
 import {
+  FLOW_RPC, RECAPTCHA_TOKEN_PLACEHOLDER, buildMediaGetInner, buildMediaPollInner, buildVideoSubmitInner,
+  extractRpcError, extractRpcFrame, hasQuotaFlag, parseMediaGetFrame, parseMediaPollFrame, parseVideoSubmitFrame,
+} from "./lib/flow-batchexecute.js";
+import {
   ACTION,
   MSG,
   PROVIDER,
@@ -256,6 +260,28 @@ async function handleInbound(rawMessage) {
       await sendCommandResult(message, { action, ok: true, mode: "B", tabId, ...result });
     } catch (error) {
       sendError(message.jobId, error instanceof Error ? error.message : "Flow page tokens could not be read");
+    }
+    return;
+  }
+
+  // Video generation, entirely inside the Flow page: mint the reCAPTCHA token and post the
+  // batchexecute submit from the same origin within milliseconds, the way the app itself does.
+  if (action === ACTION.FLOW_VIDEO_SUBMIT) {
+    try {
+      const result = await submitFlowVideo(message.data);
+      await sendCommandResult(message, { action, ok: true, ...result });
+    } catch (error) {
+      sendError(message.jobId, error instanceof Error ? error.message : "Flow video could not be submitted");
+    }
+    return;
+  }
+
+  if (action === ACTION.FLOW_MEDIA_POLL) {
+    try {
+      const result = await pollFlowMedia(message.data);
+      await sendCommandResult(message, { action, ok: true, ...result });
+    } catch (error) {
+      sendError(message.jobId, error instanceof Error ? error.message : "Flow media status could not be read");
     }
     return;
   }
@@ -911,28 +937,6 @@ async function returnFlowTabToApp(tabId) {
   }
 }
 
-async function findCharacterFlowTab() {
-  const tabs = await chrome.tabs.query({});
-  return tabs
-    .filter((tab) =>
-      Number.isInteger(tab.id)
-      && typeof tab.url === "string"
-      && isFlowTabUrl(tab.url))
-    .sort((left, right) => {
-      const leftFlow = left.url.includes("/tools/flow") ? 1 : 0;
-      const rightFlow = right.url.includes("/tools/flow") ? 1 : 0;
-      return rightFlow - leftFlow
-        || Number(right.lastAccessed || 0) - Number(left.lastAccessed || 0);
-    })[0] || null;
-}
-
-// Flow tabs are deliberately LEFT OPEN. An earlier version closed every Flow tab but one on each
-// ensureCharacterFlowTab call; that is off by request - the Extension parks its own tab on the room
-// it needs and no longer touches the others, so a Flow tab opened by hand stays open.
-//
-// Trade-off accepted: a Bridge profile wake opens a Flow tab per recovery and nothing collapses
-// those any more, so several Flow tabs can accumulate over a long run and need closing by hand.
-
 // grecaptcha enterprise is NOT on the Flow home page. It is loaded by the page that actually has
 // the generation UI - a project room - so minting against https://flow.google.com/ failed with
 // "grecaptcha.enterprise not ready" no matter how many times the tab was reloaded (measured: two
@@ -1047,34 +1051,41 @@ async function collapseFlowTabsToNewest() {
   return { found: tabs.length, closed: results.filter(Boolean).length, keptTabId: keep.id, keptUrl: keep.url };
 }
 
-async function ensureCharacterFlowTab({ active = false, projectId = "" } = {}) {
-  if (Number.isInteger(characterFlowTabId)) {
-    try {
-      const current = await chrome.tabs.get(characterFlowTabId);
-      if (isFlowTabUrl(current?.url) && !isFlowMarketingUrl(current?.url)) {
-        await reviveFlowTabIfNeeded(characterFlowTabId);
-        await parkFlowTabOnProject(characterFlowTabId, projectId);
-        if (active) await focusTab(current);
-        return { provider: PROVIDER.GOOGLE_FLOW, tabId: characterFlowTabId, reused: true };
-      }
-    } catch {
-      // Closed tab; continue to discovery/create.
-    }
-    characterFlowTabId = null;
-  }
+// Closes every Flow tab except `keepTabId`. Used when the shared tab is already known (or was
+// just created) and something else - a Bridge profile wake, the operator - opened another.
+async function closeOtherFlowTabs(keepTabId) {
+  const stale = (await chrome.tabs.query({}))
+    .filter((tab) => Number.isInteger(tab.id) && tab.id !== keepTabId && typeof tab.url === "string" && isFlowTabUrl(tab.url));
+  await Promise.all(stale.map((tab) => chrome.tabs.remove(tab.id).catch(() => {})));
+  return stale.length;
+}
 
-  const existing = await findCharacterFlowTab();
-  if (existing && isFlowMarketingUrl(existing.url)) {
-    // Reuse the tab, but put it back on the app first.
-    characterFlowTabId = existing.id;
-    await returnFlowTabToApp(existing.id);
-    await parkFlowTabOnProject(existing.id, projectId);
-    if (active) await focusTab(existing);
-    return { provider: PROVIDER.GOOGLE_FLOW, tabId: existing.id, reused: true };
+// ONE Flow tab, always - the Automate Tik rule, adopted by request. Every resolve collapses the
+// browser to a single Flow tab before using it: the tab this Extension is already driving wins
+// when it is still alive (so an operator glancing at another Flow tab never has it hijacked
+// mid-job); otherwise the most recently used Flow tab survives and the rest are closed. A
+// Bridge profile wake opens a fresh Flow tab per recovery, so without this they piled up.
+async function ensureCharacterFlowTab({ active = false, projectId = "" } = {}) {
+  let existing = null;
+  if (Number.isInteger(characterFlowTabId)) {
+    const current = await chrome.tabs.get(characterFlowTabId).catch(() => null);
+    if (isFlowTabUrl(current?.url)) {
+      await closeOtherFlowTabs(current.id);
+      existing = current;
+    } else {
+      characterFlowTabId = null;
+    }
+  }
+  if (!existing) {
+    const collapsed = await collapseFlowTabsToNewest();
+    existing = Number.isInteger(collapsed.keptTabId) ? await chrome.tabs.get(collapsed.keptTabId).catch(() => null) : null;
   }
   if (existing) {
     characterFlowTabId = existing.id;
-    if (!(await reviveFlowTabIfNeeded(existing.id))) await waitForTabComplete(existing.id);
+    // A tab left on the marketing page goes back to the app first; any other live tab is
+    // revived if Chrome discarded it, then parked on the room.
+    if (isFlowMarketingUrl(existing.url)) await returnFlowTabToApp(existing.id);
+    else if (!(await reviveFlowTabIfNeeded(existing.id))) await waitForTabComplete(existing.id);
     await parkFlowTabOnProject(existing.id, projectId);
     if (active) await focusTab(existing);
     return { provider: PROVIDER.GOOGLE_FLOW, tabId: existing.id, reused: true };
@@ -1101,6 +1112,8 @@ async function ensureCharacterFlowTab({ active = false, projectId = "" } = {}) {
     characterFlowTabCreating = creating;
   }
   const created = await creating;
+  // Anything that opened a Flow tab while ours was loading is a duplicate now.
+  await closeOtherFlowTabs(created.tabId);
   await parkFlowTabOnProject(created.tabId, projectId);
   return created;
 }
@@ -1111,6 +1124,14 @@ async function focusTab(tab) {
   if (Number.isInteger(tab.windowId)) await chrome.windows.update(tab.windowId, { focused: true });
 }
 
+// Sign-in / cookie-harvest page. The NextAuth session-token for labs.google is minted by the /fx
+// app shell itself; /fx/tools/flow bounces straight to flow.google.com, so a tab parked on Flow
+// never lands on labs.google - a signed-out profile stayed signed out with nothing to sign in on.
+// When no session cookie is found, the shared tab is sent to /fx IN FRONT and given time for SSO
+// to settle or for the operator to sign in there (the Automate Tik rule).
+const LABS_CONNECT_URL = "https://labs.google/fx";
+const LABS_SIGNIN_WAIT_MS = 75_000;
+
 async function captureFlowSession({ active = false, attempts = 8 } = {}) {
   const opened = await ensureCharacterFlowTab({ active });
   let labs = [];
@@ -1120,22 +1141,33 @@ async function captureFlowSession({ active = false, attempts = 8 } = {}) {
   }
   const installId = await extensionInstallId();
   if (labs.length === 0) {
+    // Not connected: open labs.google/fx for real (a fresh load, in front) - the /fx shell mints
+    // the session-token on load once Google SSO is present, and it is the page to sign in on
+    // when it is not. Then wait for the cookie to appear.
     try {
-      await chrome.tabs.update(opened.tabId, { active: true });
+      await chrome.tabs.update(opened.tabId, { url: `${LABS_CONNECT_URL}?connect=${Date.now()}`, active: true });
       const tab = await chrome.tabs.get(opened.tabId);
-      if (Number.isInteger(tab.windowId)) {
-        await chrome.windows.update(tab.windowId, { focused: true });
-      }
+      if (Number.isInteger(tab.windowId)) await chrome.windows.update(tab.windowId, { focused: true });
+      await waitForTabComplete(opened.tabId, 45_000);
     } catch {
-      // The caller still receives a deterministic Needs Login result.
+      // The tab disappeared while surfacing sign-in; the caller still gets a Needs Login result.
     }
-    return {
-      ok: false,
-      requiresLogin: true,
-      installId,
-      cookie: "",
-      cookieInject: "",
-    };
+    const deadline = Date.now() + LABS_SIGNIN_WAIT_MS;
+    while (labs.length === 0 && Date.now() < deadline) {
+      await wait(2_000);
+      labs = await labsSessionCookies();
+    }
+    if (labs.length === 0) {
+      return {
+        ok: false,
+        requiresLogin: true,
+        labsTabOpened: true,
+        installId,
+        cookie: "",
+        cookieInject: "",
+        error: "เปิด labs.google/fx ให้แล้ว — ลงชื่อเข้าใช้ Google ในแท็บนั้น แล้วกดเชื่อมต่ออีกครั้ง",
+      };
+    }
   }
   let google = [];
   try {
@@ -1331,6 +1363,172 @@ async function refreshCharacterCaptcha(projectId = "") {
     });
   }
   return characterFlowTabRefreshing;
+}
+
+// ---------------------------------------------------------------- Flow video via batchexecute
+//
+// Runs INSIDE the Flow project page (world: MAIN). Mints the reCAPTCHA token there and posts the
+// batchexecute envelope from the same origin straight away - the two steps the app itself does
+// ~250 ms apart. `inner` arrives with placeholders (lib/flow-batchexecute.js) because this
+// function is serialised by executeScript and can import nothing; the substitution is inlined.
+async function submitFlowVideoInPage(siteKey, captchaAction, rpcid, inner, sourcePath, tokenPlaceholder) {
+  try {
+    const deadline = Date.now() + 20_000;
+    while ((typeof grecaptcha === "undefined" || !grecaptcha.enterprise) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (typeof grecaptcha === "undefined" || !grecaptcha.enterprise) {
+      return { ok: false, error: `grecaptcha.enterprise not ready at ${location.href}` };
+    }
+    const data = (typeof window !== "undefined" && window.WIZ_global_data) || {};
+    const at = String(data.SNlM0e || "");
+    const sid = String(data.FdrFJe || "");
+    const bl = String(data.cfb2h || "");
+    if (!at || !bl) return { ok: false, error: `page tokens missing at=${Boolean(at)} bl=${Boolean(bl)} url=${location.href}` };
+
+    await new Promise((resolve) => grecaptcha.enterprise.ready(resolve));
+    const token = await Promise.race([
+      grecaptcha.enterprise.execute(siteKey, { action: captchaAction }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("reCAPTCHA execute timed out")), 15_000)),
+    ]);
+    if (!token) return { ok: false, error: "reCAPTCHA returned no token" };
+
+    const fill = (value) => {
+      if (Array.isArray(value)) return value.map(fill);
+      if (value === tokenPlaceholder) return token;
+      if (value === "__BLUE_VIRAL_UUID__") return crypto.randomUUID().toUpperCase();
+      return value;
+    };
+    const freq = JSON.stringify([[[rpcid, JSON.stringify(fill(inner)), null, "generic"]]]);
+    const params = new URLSearchParams({
+      rpcids: rpcid,
+      "source-path": sourcePath || "/",
+      bl,
+      hl: document.documentElement.lang || "en",
+      _reqid: String(Math.floor(Math.random() * 900000) + 100000),
+      rt: "c",
+    });
+    if (sid) params.set("f.sid", sid);
+    const response = await fetch(`/_/AiSandboxAngularFrontend/data/batchexecute?${params}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Same-Domain": "1" },
+      body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(at)}&`,
+    });
+    const text = await response.text();
+    return { ok: response.ok, status: response.status, text: text.slice(0, 200_000), url: location.href };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+// Same envelope without a captcha: status polls and media lookups.
+async function flowRpcInPage(rpcid, inner, sourcePath) {
+  try {
+    const data = (typeof window !== "undefined" && window.WIZ_global_data) || {};
+    const at = String(data.SNlM0e || "");
+    const sid = String(data.FdrFJe || "");
+    const bl = String(data.cfb2h || "");
+    if (!at || !bl) return { ok: false, error: `page tokens missing at=${Boolean(at)} bl=${Boolean(bl)} url=${location.href}` };
+    const freq = JSON.stringify([[[rpcid, JSON.stringify(inner), null, "generic"]]]);
+    const params = new URLSearchParams({
+      rpcids: rpcid,
+      "source-path": sourcePath || "/",
+      bl,
+      hl: document.documentElement.lang || "en",
+      _reqid: String(Math.floor(Math.random() * 900000) + 100000),
+      rt: "c",
+    });
+    if (sid) params.set("f.sid", sid);
+    const response = await fetch(`/_/AiSandboxAngularFrontend/data/batchexecute?${params}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Same-Domain": "1" },
+      body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(at)}&`,
+    });
+    const text = await response.text();
+    return { ok: response.ok, status: response.status, text: text.slice(0, 200_000), url: location.href };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function flowSourcePath(projectId) {
+  const url = flowProjectUrl(projectId);
+  return url ? url.replace(FLOW_PROJECT_URL_PREFIX, "/project/") : "/";
+}
+
+// Flow answers a rejected token or a bad envelope with an HTTP error or a frame that carries no
+// media. Both surface as an Error whose message keeps the captcha wording the Bridge's retry
+// branch keys on, so a refresh-and-resubmit happens instead of a whole-step retry.
+function describeFlowRpcFailure(result, rpcid) {
+  if (result?.error) return result.error;
+  const body = String(result?.text || "").slice(0, 300).replace(/\s+/g, " ");
+  if (result?.status === 403 || /recaptcha|unusual activity/i.test(body)) return `reCAPTCHA evaluation failed (batchexecute ${rpcid} HTTP ${result?.status}): ${body}`;
+  return `batchexecute ${rpcid} failed (HTTP ${result?.status}): ${body}`;
+}
+
+async function submitFlowVideo(data) {
+  const siteKey = typeof data?.siteKey === "string" ? data.siteKey : "";
+  const captchaAction = typeof data?.captchaAction === "string" ? data.captchaAction : "";
+  const projectId = typeof data?.projectId === "string" ? data.projectId.trim() : "";
+  if (!siteKey || !captchaAction) throw new Error("siteKey and captchaAction are required");
+  if (!flowProjectUrl(projectId)) throw new Error("a Flow projectId is required to submit a video");
+  const mode = data?.mode === "reference" ? "reference" : "startImage";
+  const rpcid = mode === "reference" ? FLOW_RPC.VIDEO_REFERENCE : FLOW_RPC.VIDEO_START_IMAGE;
+  const inner = buildVideoSubmitInner({ mode, prompt: data?.prompt, projectId, mediaId: data?.mediaId, videoModel: data?.videoModel });
+
+  let lastError = "reCAPTCHA Enterprise is not ready";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    // The room page is where grecaptcha lives; resolve the tab per attempt as mint does.
+    const opened = await ensureCharacterFlowTab({ projectId });
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: opened.tabId },
+      world: "MAIN",
+      func: submitFlowVideoInPage,
+      args: [siteKey, captchaAction, rpcid, inner, flowSourcePath(projectId), RECAPTCHA_TOKEN_PLACEHOLDER],
+    });
+    const result = results?.[0]?.result;
+    if (result?.ok) {
+      const parsed = parseVideoSubmitFrame(extractRpcFrame(result.text, rpcid));
+      if (parsed?.mediaId) return { provider: PROVIDER.GOOGLE_FLOW, tabId: opened.tabId, rpcid, mode, projectId, ...parsed };
+      // Flow answers an exhausted quota with a normal-looking frame that just carries no media.
+      if (hasQuotaFlag(result.text)) throw new Error("FLOW_USER_QUOTA_REACHED: Google Flow quota exhausted for this account");
+      const rpcError = extractRpcError(result.text, rpcid);
+      throw new Error(`batchexecute ${rpcid} returned no media${rpcError ? ` (rpc error ${rpcError})` : `: ${String(result.text || "").slice(0, 300).replace(/\s+/g, " ")}`}`);
+    }
+    lastError = describeFlowRpcFailure(result, rpcid);
+    // Only a not-yet-loaded grecaptcha earns a second try; a rejected submit is the Bridge's call.
+    if (!/grecaptcha\.enterprise not ready/.test(lastError)) break;
+    await wait(2_000);
+  }
+  throw new Error(lastError);
+}
+
+async function pollFlowMedia(data) {
+  const projectId = typeof data?.projectId === "string" ? data.projectId.trim() : "";
+  const mediaIds = Array.isArray(data?.mediaIds) ? data.mediaIds.map((id) => String(id || "").trim()).filter(Boolean) : [];
+  if (!mediaIds.length) throw new Error("mediaIds are required");
+  const tabId = await flowAppTabId();
+  const sourcePath = flowSourcePath(projectId);
+  const run = async (rpcid, inner) => {
+    const results = await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func: flowRpcInPage, args: [rpcid, inner, sourcePath] });
+    const result = results?.[0]?.result;
+    if (!result?.ok) throw new Error(describeFlowRpcFailure(result, rpcid));
+    return result.text;
+  };
+  const entries = parseMediaPollFrame(extractRpcFrame(await run(FLOW_RPC.MEDIA_POLL, buildMediaPollInner(mediaIds)), FLOW_RPC.MEDIA_POLL));
+  const media = [];
+  for (const id of mediaIds) {
+    let entry = entries.find((candidate) => candidate.mediaId === id) || { mediaId: id, status: "unknown", statusCode: null, url: null, error: null, workflowId: "", projectId: "" };
+    // The poll frame reports completion but not the file; the media lookup carries the CDN url.
+    if (entry.status === "completed" && !entry.url) {
+      const detail = parseMediaGetFrame(extractRpcFrame(await run(FLOW_RPC.MEDIA_GET, buildMediaGetInner(id)), FLOW_RPC.MEDIA_GET));
+      if (detail?.url) entry = { ...entry, url: detail.url, workflowId: entry.workflowId || detail.workflowId, projectId: entry.projectId || detail.projectId };
+    }
+    media.push(entry);
+  }
+  return { provider: PROVIDER.GOOGLE_FLOW, tabId, media };
 }
 
 async function mintRecaptchaInPage(siteKey, captchaAction) {

@@ -93,7 +93,8 @@ function findFollowButtons(nodes) {
   return nodes.filter((node) => node.packageName === TIKTOK_PKG && node.text === TAP_FOLLOW_IN_LIST_ACTION_TEXT && node.boundsRect);
 }
 
-export async function doFlow2(deviceId, cfg = {}, { log = () => {} } = {}) {
+// onFollow(count) fires after every follow tap so a caller can show live progress.
+export async function doFlow2(deviceId, cfg = {}, { log = () => {}, onFollow = () => {} } = {}) {
   log("F2: เปิดโปรไฟล์ตัวเอง");
   await runMappedAction(deviceId, OPEN_PROFILE_TAB_ACTION);
   await sleep(1_200);
@@ -142,6 +143,7 @@ export async function doFlow2(deviceId, cfg = {}, { log = () => {} } = {}) {
     const b = button.boundsRect;
     await tap(deviceId, (b.left + b.right) / 2, (b.top + b.bottom) / 2);
     followSuccess += 1;
+    try { onFollow(followSuccess); } catch { /* progress reporting must never break the flow */ }
     tapsSinceScroll += 1;
     log(`F2: follow แล้ว ${followSuccess}/${addCount}`);
     await sleep(delayMs);

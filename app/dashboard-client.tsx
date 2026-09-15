@@ -590,11 +590,11 @@ export default function DashboardClient() {
     await runNext();
   };
 
-  return <AppShell active="dashboard">
+  return <AppShell active="generate">
     <div className="page bv2-dashboard">
       <header className="bv2-page-head">
         <div className="bv2-title">
-          <h1>Dashboard</h1>
+          <h1>Generate video</h1>
           <p>ภาพรวมการทำงานและสถานะโปรเจกต์</p>
         </div>
         <Link className="primary big bv2-create-btn" href="/create-project"><Plus />สร้าง Project ใหม่</Link>

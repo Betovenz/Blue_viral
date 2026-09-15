@@ -31,10 +31,13 @@ test("accepted image and R2V checkpoints are polled before any resubmit and merg
   const runner = fs.readFileSync(new URL("../bridge/project-runner.mjs", import.meta.url), "utf8");
   const execution = fs.readFileSync(new URL("../lib/data/execution.ts", import.meta.url), "utf8");
   const queue = fs.readFileSync(new URL("../lib/data/queue.ts", import.meta.url), "utf8");
-  assert.ok(engine.indexOf("if (acceptedCheckpoint)") < engine.indexOf('operation: "start_reference_video"'));
-  assert.match(engine, /operation:\s*"poll_reference_video"/);
-  assert.match(engine, /operation:\s*mediaType === "image" \? "poll_image" : "poll_reference_video"/);
-  assert.match(engine, /operation:\s*"start_image"/);
+  // Video: an accepted submit is only ever polled (pollVideoInFlowPage), never resubmitted -
+  // the checkpoint check precedes the flowVideoSubmit command.
+  assert.ok(engine.indexOf("if (!acceptedCheckpoint) {") < engine.indexOf('extensionCommand("flowVideoSubmit"'));
+  assert.match(engine, /return pollVideoInFlowPage\(acceptedCheckpoint\);/);
+  // Image: an accepted checkpoint is polled (pollImageInFlow) before any new generateImage submit.
+  assert.ok(engine.indexOf("if (acceptedCheckpoint) return pollImageInFlow(session, acceptedCheckpoint);") < engine.indexOf("const accepted = await generateImage({"));
+  assert.match(engine, /pollImageResult\(\{ cookieHeader: session\.cookieHeader, checkpoint, signal: context\.signal \}\)/);
   assert.match(engine, /acceptedCheckpoint\.mediaUrl/);
   assert.match(runner, /type:\s*"scene\.video\.accepted"/);
   assert.match(runner, /acceptedCheckpoint:\s*scene\.recovery\?\.pendingMediaName/);

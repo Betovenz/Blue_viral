@@ -384,10 +384,13 @@ export async function connectFlowAccount({
   }
   let captured;
   try {
+    // A signed-out profile is sent to labs.google/fx and given up to ~75 s to sign in (plus the
+    // page load) before the Extension answers; the wait has to outlast that or the answer is
+    // reported as a timeout while the operator is still typing their password.
     captured = await extensionCommand(
       captureAction,
       { provider: "google_flow", ...captureData },
-      45_000,
+      150_000,
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

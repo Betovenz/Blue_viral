@@ -16,7 +16,15 @@
 // Same vocabulary the rest of the app already uses for projects and characters
 // ("male" | "female"), so a device's gender can be compared against a Final video's without
 // translating between two sets of words. "" means the device accepts either.
+import { localAdbBridgeFetch } from "@/lib/client/local-adb-bridge";
+
 export type DeviceGender = "" | "male" | "female";
+
+// Talks to the ADB bridge directly. The registry used to go through the app's /api/device-registry
+// proxy to the Extension bridge, so whenever that bridge was offline every save was silently
+// lost and the phone existed only in this browser. The ADB bridge is the process that actually
+// uses the registry and is up whenever phones are, so it owns the file now.
+const registryFetch = (path: string, init?: RequestInit) => localAdbBridgeFetch(`/device-registry${path}`, init);
 
 export type DeviceRegistryEntry = {
   nickname: string;
@@ -92,13 +100,13 @@ export async function hydrateDeviceRegistry(): Promise<void> {
       // never overwrites an entry it already has, so this can be repeated harmlessly.
       const legacy = readLegacyLocalStorage();
       if (Object.keys(legacy).length > 0) {
-        await fetch("/api/device-registry", {
+        await registryFetch("/import", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ devices: legacy }),
         }).catch(() => null);
       }
-      const response = await fetch("/api/device-registry", { cache: "no-store" });
+      const response = await registryFetch("", { cache: "no-store" });
       const payload = await response.json() as { ok?: boolean; data?: { devices?: Record<string, unknown> } };
       const devices = payload?.data?.devices;
       if (response.ok && payload.ok && devices && typeof devices === "object") {
@@ -132,7 +140,7 @@ export function writeDeviceRegistry(serial: string | null, patch: Partial<Device
   if (serial) {
     cache.set(serial, next);
     // Fire-and-forget: the cache is already correct, so the UI must not wait on the round trip.
-    void fetch("/api/device-registry", {
+    void registryFetch("", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ serial, entry: next }),
@@ -146,6 +154,6 @@ export function writeDeviceRegistry(serial: string | null, patch: Partial<Device
 export function removeDeviceRegistry(serial: string | null) {
   if (!serial) return;
   cache.delete(serial);
-  void fetch(`/api/device-registry?serial=${encodeURIComponent(serial)}`, { method: "DELETE" }).catch(() => null);
+  void registryFetch(`?serial=${encodeURIComponent(serial)}`, { method: "DELETE" }).catch(() => null);
   try { window.localStorage.removeItem(`${LEGACY_KEY_PREFIX}${serial}`); } catch { /* storage unavailable */ }
 }

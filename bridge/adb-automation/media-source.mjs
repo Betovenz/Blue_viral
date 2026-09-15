@@ -69,7 +69,7 @@ async function discoverActiveBridgeBaseUrl() {
   return activeBridgeBaseUrlPromise;
 }
 
-async function fetchResults(appBaseUrl) {
+export async function fetchResults(appBaseUrl) {
   const cached = resultsCache.get(appBaseUrl);
   if (cached && Date.now() - cached.createdAt < RESULTS_CACHE_TTL_MS) return cached.promise;
   const promise = (async () => {

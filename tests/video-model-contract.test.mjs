@@ -88,7 +88,10 @@ test("runtime payload, checkpoint identity, aggregate metadata and API validatio
   const queue = fs.readFileSync(new URL("../lib/data/queue.ts", import.meta.url), "utf8");
   const execution = fs.readFileSync(new URL("../lib/data/execution.ts", import.meta.url), "utf8");
   const createRoute = fs.readFileSync(new URL("../app/api/projects/route.ts", import.meta.url), "utf8");
-  assert.match(engine, /videoModelName:\s*video\?\.videoModel/);
+  // The exact selected model is what the Extension submits to Flow (batchexecute) and what the
+  // checkpoint records; the retired REST payload's videoModelName is gone with the Python path.
+  assert.match(engine, /prompt, mediaId: input\.startImageMediaId, videoModel: video\.videoModel, mode,/);
+  assert.match(engine, /videoModel: video\.videoModel,\s*\n\s*videoGenerationMode:/);
   assert.match(adapter, /reference\.video_model_value = lambda _value: requested_video_model/);
   assert.match(runner, /scene\.recovery\?\.videoModel === videoConfig\.videoModel/);
   assert.match(runner, /Number\.isFinite\(Number\(scene\.recovery\?\.durationSeconds\)\)/);

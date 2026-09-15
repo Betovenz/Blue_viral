@@ -58,7 +58,7 @@ export const BASELINE_FLOW_CAPABILITIES = Object.freeze([
 // that are absent, and the feature needing one fails when it is used rather than blocking the
 // whole connection. A capability OUTSIDE this list is still an error - that is an unknown build.
 export const REQUIRED_FLOW_CAPABILITIES = Object.freeze([
-  ...BASELINE_FLOW_CAPABILITIES, "flowRoomCreate", "flowWebTokens",
+  ...BASELINE_FLOW_CAPABILITIES, "flowRoomCreate", "flowWebTokens", "flowVideoSubmit", "flowMediaPoll",
 ]);
 export const BASELINE_TIKTOK_CAPABILITIES = Object.freeze([
   "ping", "status", "scanTikTokProfile", "publishTikTok",

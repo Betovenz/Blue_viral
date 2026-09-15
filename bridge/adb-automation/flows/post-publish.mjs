@@ -2,7 +2,6 @@
 // Success confirmation is a fixed wait after the tap (matching the reference exactly — it
 // does NOT watch for a success toast either, just sleeps postPublishWaitAfterTapMs then
 // assumes done).
-import { escape } from "../device-gestures.mjs";
 import { sleep, isStopRequested } from "../adb-exec.mjs";
 import { runMappedAction } from "../action-runner.mjs";
 
@@ -21,8 +20,11 @@ const TAP_POST_ACTION = {
   ],
 };
 
+// No Back press between the caption and the Post button. The reference sent one to close the
+// keyboard, but on the devices in use Back leaves the caption screen instead, and the Post
+// button is then not there to tap. The caption step ends with the field verified; the Post
+// button is reachable straight from that state, keyboard or not.
 export async function postPublishFlow(deviceId, { waitAfterTapMs = 10_000, log = () => {} } = {}) {
-  await escape(deviceId).catch(() => {});
   await sleep(500);
   log("Post: กดโพสต์");
   if (!(await runMappedAction(deviceId, TAP_POST_ACTION))) throw new Error("post-publish: could not find the Post button");

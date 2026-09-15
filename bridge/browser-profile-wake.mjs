@@ -19,6 +19,8 @@ const PERSISTENT_ACTIONS = new Set([
   "refreshCaptcha",
   "connectProvider",
   "generateGrok",
+  "flowVideoSubmit",
+  "flowMediaPoll",
 ]);
 
 function clean(value, max = 200) {
