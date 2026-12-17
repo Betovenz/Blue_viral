@@ -58,3 +58,25 @@ __pycache__/
 # accidentally swept in from a teammate's merge (npm cache blobs, local Android SDK binaries)
 /.npm-cache/
 /tools/
+
+# --- Cleanup & Security ---
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.bat
+*.cmd
+.claude/
+.team/
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+dist/
+build/
+*.zip
+*.bak
+*.log
+*-logs.txt
