@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
@@ -12,7 +12,7 @@ test("Flow result metadata resolves Abra with its model-derived scene duration",
   assert.deepEqual(resolveResultVideoSettings({
     provider: "google-flow",
     metadata: { videoModel: "abra_r2v_10s", durationSeconds: 20 },
-    projectVideoModel: "veo_3_1_i2v_lite",
+    projectVideoModel: "veo_3_1_r2v_lite",
   }), { videoModel: "abra_r2v_10s", sceneDurationSec: 10 });
   assert.equal(resultVideoModelLabel("abra_r2v_10s"), "Omni Flash 10s");
   assert.deepEqual(resolveResultVideoSettings({
@@ -24,15 +24,15 @@ test("Flow result metadata resolves Abra with its model-derived scene duration",
 test("queue snapshot resolves Veo before a conflicting project fallback", () => {
   assert.deepEqual(resolveResultVideoSettings({
     provider: "google-flow",
-    queueSnapshot: { videoModel: "veo_3_1_i2v_lite", sceneDurationSec: 8 },
+    queueSnapshot: { videoModel: "veo_3_1_r2v_lite", sceneDurationSec: 8 },
     projectVideoModel: "abra_r2v_10s",
-  }), { videoModel: "veo_3_1_i2v_lite", sceneDurationSec: 8 });
-  assert.equal(resultVideoModelLabel("veo_3_1_i2v_lite"), "Veo 3.1 I2V Lite 8s");
+  }), { videoModel: "veo_3_1_r2v_lite", sceneDurationSec: 8 });
+  assert.equal(resultVideoModelLabel("veo_3_1_r2v_lite"), "Veo 3.1 I2V Lite 8s");
 });
 
 test("legacy Flow result without model resolves to Veo 8s", () => {
   assert.deepEqual(resolveResultVideoSettings({ provider: "google-flow" }), {
-    videoModel: "veo_3_1_i2v_lite",
+    videoModel: "veo_3_1_r2v_lite",
     sceneDurationSec: 8,
   });
 });

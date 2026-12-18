@@ -4,7 +4,7 @@ CREATE TABLE `__new_projects` (
 	`title` text NOT NULL,
 	`career` text NOT NULL,
 	`summary` text DEFAULT '' NOT NULL,
-	`video_model` text DEFAULT 'veo_3_1_i2v_lite',
+	`video_model` text DEFAULT 'veo_3_1_r2v_lite',
 	`scene_duration_sec` integer DEFAULT 8,
 	`scene_count` integer DEFAULT 1 NOT NULL,
 	`cinematic_mood` text DEFAULT 'ดราม่า' NOT NULL,

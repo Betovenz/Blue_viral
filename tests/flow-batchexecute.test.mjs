@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
@@ -37,8 +37,8 @@ test("video submit payload follows the captured MZZa6b / eb1hJf envelope with th
     [null, 22, null, null, null, PROJECT, null, null, null, null, [RECAPTCHA_TOKEN_PLACEHOLDER, 1]],
     ["C", 2],
   ]);
-  const startImage = buildVideoSubmitInner({ mode: "startImage", prompt: "p", projectId: PROJECT, mediaId: REF_IMAGE, videoModel: "veo_3_1_i2v_lite_low_priority", uuids: ["A", "B", "C"] });
-  assert.deepEqual(startImage[0][0], [[null, null, [[["p"]]]], "veo_3_1_i2v_lite_low_priority", FLOW_ASPECT.portrait, null, [null, REF_IMAGE, null, null, null, [null, null, 1, 1]], [null, null, null, null, "A", "B"]]);
+  const startImage = buildVideoSubmitInner({ mode: "startImage", prompt: "p", projectId: PROJECT, mediaId: REF_IMAGE, videoModel: "veo_3_1_r2v_lite_low_priority", uuids: ["A", "B", "C"] });
+  assert.deepEqual(startImage[0][0], [[null, null, [[["p"]]]], "veo_3_1_r2v_lite_low_priority", FLOW_ASPECT.portrait, null, [null, REF_IMAGE, null, null, null, [null, null, 1, 1]], [null, null, null, null, "A", "B"]]);
   // Portrait is what the capture produced (720x1280 outputs) with this value in the aspect slot.
   assert.equal(FLOW_ASPECT.portrait, 1);
   assert.throws(() => buildVideoSubmitInner({ mode: "text", prompt: "p", projectId: PROJECT, mediaId: REF_IMAGE, videoModel: "x" }), /unknown video submit mode/);

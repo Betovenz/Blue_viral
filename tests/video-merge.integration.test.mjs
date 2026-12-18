@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import fs from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -64,7 +64,7 @@ test("merges two Veo 8s fixtures into a playable ~16s MP4", { timeout: 360_000 }
   const result = await mergeSceneVideos([
     { localFile: fixtures.veoA, durationSeconds: 8, sceneNumber: 1 },
     { localFile: fixtures.veoB, durationSeconds: 8, sceneNumber: 2 },
-  ], "merge-veo", tempDir, "http://127.0.0.1:8787", { videoModel: "veo_3_1_i2v_lite", sceneDurationSeconds: 8 });
+  ], "merge-veo", tempDir, "http://127.0.0.1:8787", { videoModel: "veo_3_1_r2v_lite", sceneDurationSeconds: 8 });
   assert.deepEqual(result.sceneOrder, [1, 2]);
   assert.equal(result.videoCodec, "h264");
   assert.equal(result.audioCodec, "aac");
@@ -75,7 +75,7 @@ test("missing clip fails closed and produces no Completed output", async () => {
   await assert.rejects(() => mergeSceneVideos([
     { localFile: fixtures.veoA, durationSeconds: 8 },
     { localFile: path.join(tempDir, "missing.mp4"), durationSeconds: 8 },
-  ], "merge-missing", tempDir, "http://127.0.0.1:8787", { videoModel: "veo_3_1_i2v_lite", sceneDurationSeconds: 8 }), /All generated scene clips are required/);
+  ], "merge-missing", tempDir, "http://127.0.0.1:8787", { videoModel: "veo_3_1_r2v_lite", sceneDurationSeconds: 8 }), /All generated scene clips are required/);
 });
 
 test("normal fractional provider duration is playable and model tolerance is informational", () => {

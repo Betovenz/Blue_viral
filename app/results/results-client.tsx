@@ -15,7 +15,7 @@ type ResultRow = {
   status: string;
   outputUrl?: string | null;
   durationSeconds?: number | null;
-  videoModel?: "abra_r2v_4s" | "abra_r2v_6s" | "abra_r2v_8s" | "abra_r2v_10s" | "veo_3_1_i2v_lite" | "veo_3_1_i2v_lite_low_priority" | "veo_3_1_r2v_lite_low_priority" | "veo_3_1_r2v_lite" | null;
+  videoModel?: "abra_r2v_4s" | "abra_r2v_6s" | "abra_r2v_8s" | "abra_r2v_10s" | "veo_3_1_r2v_lite" | "veo_3_1_r2v_lite_low_priority" | "veo_3_1_r2v_lite_low_priority" | "veo_3_1_r2v_lite" | null;
   sceneDurationSec?: number | null;
   errorMessage?: string | null;
   queueStatus?: string | null;

@@ -443,7 +443,7 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false,
-          "default": "'veo_3_1_i2v_lite'"
+          "default": "'veo_3_1_r2v_lite'"
         },
         "scene_duration_sec": {
           "name": "scene_duration_sec",
@@ -517,11 +517,11 @@
       "checkConstraints": {
         "projects_video_model_check": {
           "name": "projects_video_model_check",
-          "value": "\"projects\".\"video_model\" is null or \"projects\".\"video_model\" in ('abra_r2v_10s', 'veo_3_1_i2v_lite')"
+          "value": "\"projects\".\"video_model\" is null or \"projects\".\"video_model\" in ('abra_r2v_10s', 'veo_3_1_r2v_lite')"
         },
         "projects_scene_duration_check": {
           "name": "projects_scene_duration_check",
-          "value": "(\"projects\".\"video_model\" is null and \"projects\".\"scene_duration_sec\" is null) or (\"projects\".\"video_model\" = 'abra_r2v_10s' and \"projects\".\"scene_duration_sec\" = 10) or (\"projects\".\"video_model\" = 'veo_3_1_i2v_lite' and \"projects\".\"scene_duration_sec\" = 8)"
+          "value": "(\"projects\".\"video_model\" is null and \"projects\".\"scene_duration_sec\" is null) or (\"projects\".\"video_model\" = 'abra_r2v_10s' and \"projects\".\"scene_duration_sec\" = 10) or (\"projects\".\"video_model\" = 'veo_3_1_r2v_lite' and \"projects\".\"scene_duration_sec\" = 8)"
         },
         "projects_scene_count_check": {
           "name": "projects_scene_count_check",

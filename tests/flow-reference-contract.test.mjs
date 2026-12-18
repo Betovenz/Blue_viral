@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import fs from "node:fs";
@@ -57,7 +57,7 @@ def first_text(*values):
     return ""
 
 def video_model_value(value):
-    return value or "veo_3_1_i2v_lite"
+    return value or "veo_3_1_r2v_lite"
 
 async def get_labs_access_token(client, cookie_inject, labs_cookie):
     return "runtime-access-token", "runtime-cookie", "test"
@@ -158,7 +158,7 @@ def media_to_result(media, fallback_type, project_id):
       operation: "start_image", mediaType: "image", prompt: "Storyboard scene",
       imageCaptcha: "fixture-captcha", cookie: "fixture-cookie",
       options: {
-        projectId: "flow-project-1", imageModel: "NARWHAL", seed: 123,
+        projectId: "flow-project-1", imageModel: "BELUGA", seed: 123,
         referenceImageIds: ["character-media-1"],
       },
     }, env);
@@ -197,7 +197,7 @@ def first_text(*values):
     return ""
 
 def video_model_value(value):
-    return value or "veo_3_1_i2v_lite"
+    return value or "veo_3_1_r2v_lite"
 
 LAST_BODY = None
 POST_CALLS = 0
@@ -311,10 +311,10 @@ async def run(payload):
       const character = await runPython({
         operation: "generate", mediaType: "image",
         prompt: `${lockedIdentitySpec} Distinct Character continuity frame ${sceneNumber}.`,
-        options: { projectId: "flow-project-uuid", imageModel: "NARWHAL", referenceImageIds: [], seed: identitySeed },
+        options: { projectId: "flow-project-uuid", imageModel: "BELUGA", referenceImageIds: [], seed: identitySeed },
       }, env);
       stageOrder.push(`scene.${sceneNumber}.character`);
-      assert.equal(character.imageModel, "NARWHAL");
+      assert.equal(character.imageModel, "BELUGA");
       assert.equal(character.seed, identitySeed);
       assert.deepEqual(character.referenceImageIds, []);
       imageMediaIds.push(character.mediaId);
@@ -322,12 +322,12 @@ async def run(payload):
       const storyboard = await runPython({
         operation: "generate", mediaType: "image", prompt: `Scene ${sceneNumber} storyboard prompt`,
         options: {
-          projectId: "flow-project-uuid", imageModel: "NARWHAL", seed: identitySeed + 10_000 + sceneNumber,
+          projectId: "flow-project-uuid", imageModel: "BELUGA", seed: identitySeed + 10_000 + sceneNumber,
           referenceImageIds: [character.mediaId],
         },
       }, env);
       stageOrder.push(`scene.${sceneNumber}.storyboard`);
-      assert.equal(storyboard.imageModel, "NARWHAL");
+      assert.equal(storyboard.imageModel, "BELUGA");
       assert.deepEqual(storyboard.referenceImageIds, [character.mediaId]);
       imageMediaIds.push(storyboard.mediaId);
 

@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+﻿import { sql } from "drizzle-orm";
 import {
   check,
   index,
@@ -15,7 +15,7 @@ export const projects = sqliteTable(
     title: text("title").notNull(),
     career: text("career").notNull(),
     summary: text("summary").notNull().default(""),
-    videoModel: text("video_model").default("veo_3_1_i2v_lite"),
+    videoModel: text("video_model").default("veo_3_1_r2v_lite"),
     sceneDurationSec: integer("scene_duration_sec").default(8),
     sceneCount: integer("scene_count").notNull().default(1),
     cinematicMood: text("cinematic_mood").notNull().default("ดราม่า"),

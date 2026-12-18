@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -109,7 +109,7 @@ test("no-ref sends an empty imageInputs array, forces 3:4, and returns a stable 
     assert.match(generate.url, /projects\/character-project-a\/flowMedia:batchGenerateImages$/);
     assert.doesNotMatch(generate.url, /main-project/);
     const body = JSON.parse(generate.init.body);
-    assert.equal(body.requests[0].imageModelName, "NARWHAL");
+    assert.equal(body.requests[0].imageModelName, "BELUGA");
     assert.equal(body.requests[0].imageAspectRatio, "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR");
     assert.deepEqual(body.requests[0].imageInputs, []);
     assert.equal(result.outputUrl, "http://127.0.0.1:8787/media/character/character-media-character-1.png");
@@ -387,7 +387,7 @@ test("character flow has a strict extension allowlist and no Dashboard queue sid
   assert.doesNotMatch(moduleSource, /\/api\/(?:queue|runner|projects|autoplay)/);
   assert.doesNotMatch(moduleSource, /flow\.generateImage|flow\.generateVideo|blueviral\.generate/);
   assert.equal(__testing.FLOW_ASPECT, "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR");
-  assert.equal(__testing.FLOW_MODEL, "NARWHAL");
+  assert.equal(__testing.FLOW_MODEL, "BELUGA");
 });
 
 test("validation rejects wrong provider/aspect ratio before account or network work", () => {

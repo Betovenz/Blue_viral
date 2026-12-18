@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
@@ -71,7 +71,7 @@ test("generateImage posts the batchGenerateImages body Automate Tik sends and re
   const fetches = scriptFetch([{ json: { media: [{ name: "media-1" }], workflows: [{ workflowId: "wf-1" }] } }]);
   try {
     const accepted = await generateImage({
-      accessToken: "tok", projectId: "proj-1", recaptchaToken: "cap", prompt: "a cat", model: "NARWHAL",
+      accessToken: "tok", projectId: "proj-1", recaptchaToken: "cap", prompt: "a cat", model: "BELUGA",
       referenceMediaIds: ["ref-1"], seed: 42,
     });
     assert.deepEqual(accepted, { mediaId: "media-1", pendingMediaName: "media-1", workflowId: "wf-1", seed: 42, url: "" });
@@ -82,7 +82,7 @@ test("generateImage posts the batchGenerateImages body Automate Tik sends and re
     assert.equal(body.useNewMedia, true);
     assert.equal(body.clientContext.tool, "PINHOLE");
     assert.deepEqual(body.clientContext.recaptchaContext, { token: "cap", applicationType: "RECAPTCHA_APPLICATION_TYPE_WEB" });
-    assert.equal(body.requests[0].imageModelName, "NARWHAL");
+    assert.equal(body.requests[0].imageModelName, "BELUGA");
     assert.equal(body.requests[0].imageAspectRatio, "IMAGE_ASPECT_RATIO_PORTRAIT");
     assert.deepEqual(body.requests[0].structuredPrompt, { parts: [{ text: "a cat" }] });
     assert.deepEqual(body.requests[0].imageInputs, [{ imageInputType: "IMAGE_INPUT_TYPE_REFERENCE", name: "ref-1" }]);
@@ -96,12 +96,12 @@ test("a missing input fails before any request and is marked safe to retry; a 40
   const fetches = scriptFetch([{ status: 403, text: '{"error":{"message":"reCAPTCHA evaluation failed"}}' }]);
   try {
     await assert.rejects(
-      () => generateImage({ accessToken: "tok", projectId: "p", recaptchaToken: "", prompt: "x", model: "NARWHAL" }),
+      () => generateImage({ accessToken: "tok", projectId: "p", recaptchaToken: "", prompt: "x", model: "BELUGA" }),
       (error) => error.safeToRetry === true && error.submitState === "before_http_submit",
     );
     assert.equal(fetches.calls.length, 0);
     await assert.rejects(
-      () => generateImage({ accessToken: "tok", projectId: "p", recaptchaToken: "cap", prompt: "x", model: "NARWHAL" }),
+      () => generateImage({ accessToken: "tok", projectId: "p", recaptchaToken: "cap", prompt: "x", model: "BELUGA" }),
       /HTTP 403: .*reCAPTCHA evaluation failed/,
     );
   } finally {

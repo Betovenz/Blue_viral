@@ -443,7 +443,7 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false,
-          "default": "'veo_3_1_i2v_lite'"
+          "default": "'veo_3_1_r2v_lite'"
         },
         "scene_duration_sec": {
           "name": "scene_duration_sec",

@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import importlib.util
 import json
 import os
@@ -30,7 +30,7 @@ AUDIO_FAILURE_PREFERENCE = (
     os.environ.get("BLUE_VIRAL_FLOW_AUDIO_FAILURE_PREFERENCE", "").strip()
     or "BLOCK_SILENCED_VIDEOS"
 )
-BANANA_2_IMAGE_MODEL = "NARWHAL"
+BANANA_2_IMAGE_MODEL = "BELUGA"
 ABRA_REFERENCE_VIDEO_MODEL = "abra_r2v_10s"
 ABRA_VIDEO_MODEL_DURATIONS = {
     "abra_r2v_4s": 4,

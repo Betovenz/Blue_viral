@@ -56,7 +56,7 @@ CREATE TABLE `__new_projects` (
 	`title` text NOT NULL,
 	`career` text NOT NULL,
 	`summary` text DEFAULT '' NOT NULL,
-	`video_model` text DEFAULT 'veo_3_1_i2v_lite',
+	`video_model` text DEFAULT 'veo_3_1_r2v_lite',
 	`scene_duration_sec` integer DEFAULT 8,
 	`scene_count` integer DEFAULT 1 NOT NULL,
 	`cinematic_mood` text DEFAULT 'ดราม่า' NOT NULL,
@@ -64,8 +64,8 @@ CREATE TABLE `__new_projects` (
 	`status` text DEFAULT 'draft' NOT NULL,
 	`created_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL,
 	`updated_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL,
-	CONSTRAINT "projects_video_model_check" CHECK("__new_projects"."video_model" is null or "__new_projects"."video_model" in ('abra_r2v_10s', 'veo_3_1_i2v_lite')),
-	CONSTRAINT "projects_scene_duration_check" CHECK(("__new_projects"."video_model" is null and "__new_projects"."scene_duration_sec" is null) or ("__new_projects"."video_model" = 'abra_r2v_10s' and "__new_projects"."scene_duration_sec" = 10) or ("__new_projects"."video_model" = 'veo_3_1_i2v_lite' and "__new_projects"."scene_duration_sec" = 8)),
+	CONSTRAINT "projects_video_model_check" CHECK("__new_projects"."video_model" is null or "__new_projects"."video_model" in ('abra_r2v_10s', 'veo_3_1_r2v_lite')),
+	CONSTRAINT "projects_scene_duration_check" CHECK(("__new_projects"."video_model" is null and "__new_projects"."scene_duration_sec" is null) or ("__new_projects"."video_model" = 'abra_r2v_10s' and "__new_projects"."scene_duration_sec" = 10) or ("__new_projects"."video_model" = 'veo_3_1_r2v_lite' and "__new_projects"."scene_duration_sec" = 8)),
 	CONSTRAINT "projects_scene_count_check" CHECK("__new_projects"."scene_count" between 1 and 10),
 	CONSTRAINT "projects_status_check" CHECK("__new_projects"."status" in ('draft', 'queued', 'processing', 'stopped', 'completed', 'failed'))
 );

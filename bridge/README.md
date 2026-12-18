@@ -56,7 +56,7 @@ remain private Bridge state and are not included in public status payloads.
 
 `sessionState` is one of `authenticated`, `needs_login`, `offline`, or `unavailable`. `accountIdentifier` and `remainingCredits` are `null` when unavailable. The endpoint never returns an access token, cookie, session, captcha, signed URL, Extension install ID, or raw profile/account object. Credit lookup uses the selected bound Google Flow account and the external Flow runtime's constants; it is cached for 60 seconds and concurrent checks are coalesced per bound profile. Main Queue, direct Flow and Character generation completion invalidate the cache so the next Sidebar refresh performs a fresh lookup. Frontend polling at 15–30 seconds is appropriate; `checkedAt` identifies when the credit provider was actually checked.
 
-`abra_r2v_10s` is the new-project 10-second default. The runner requires the persisted Storyboard `mediaId`; the adapter maps it to `referenceImages[].mediaId` with `IMAGE_USAGE_TYPE_ASSET` and calls `video:batchAsyncGenerateVideoReferenceImages`. It never uses a T2V/Start Image endpoint or prompt-only fallback for Abra. Legacy `veo_3_1_i2v_lite` remains selectable at 8 seconds.
+`abra_r2v_10s` is the new-project 10-second default. The runner requires the persisted Storyboard `mediaId`; the adapter maps it to `referenceImages[].mediaId` with `IMAGE_USAGE_TYPE_ASSET` and calls `video:batchAsyncGenerateVideoReferenceImages`. It never uses a T2V/Start Image endpoint or prompt-only fallback for Abra. Legacy `veo_3_1_r2v_lite` remains selectable at 8 seconds.
 
 ## Character voice logs
 

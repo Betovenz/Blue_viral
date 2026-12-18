@@ -74,8 +74,8 @@ The current Blue Viral adapter invokes the approved read-only AutoGT Pro `flow_b
 ## Video model contract and current live gate
 
 - The current generation runner, queue claim, preflight and release gate are Google Flow only. Grok project data may remain for future product work, but Grok rows are never selected, claimed, retried or used to validate this release.
-- New Google Flow projects persist `abra_t2v_10s` with 10 seconds per scene. Existing Project/Draft/Queue snapshots without model fields migrate in memory as legacy `veo_3_1_i2v_lite` with 8 seconds per scene.
-- The only accepted pairs are `abra_t2v_10s` + 10 and `veo_3_1_i2v_lite` + 8. Unknown models and client duration mismatches fail before queue claim. Model and duration are part of checkpoint identity and Result metadata.
+- New Google Flow projects persist `abra_t2v_10s` with 10 seconds per scene. Existing Project/Draft/Queue snapshots without model fields migrate in memory as legacy `veo_3_1_r2v_lite` with 8 seconds per scene.
+- The only accepted pairs are `abra_t2v_10s` + 10 and `veo_3_1_r2v_lite` + 8. Unknown models and client duration mismatches fail before queue claim. Model and duration are part of checkpoint identity and Result metadata.
 - AutoGT Pro's captured model catalog (`API/API Check-Project.txt`) identifies `abra_t2v_10s` as text-to-video: it has `videoLengthSeconds: 10` but no `VIDEO_REQUIREMENT_START_IMAGE`. The distinct `abra_i2v_10s` entry requires `VIDEO_REQUIREMENT_START_IMAGE`, but that model is not in the owner-approved allowlist.
 - Because Blue Viral requires every video to consume its scene Storyboard `mediaId`, `abra_t2v_10s` is deliberately non-runnable and `/api/runner/preflight` returns `VIDEO_MODEL_STORYBOARD_INCOMPATIBLE` with action `select_veo_i2v` while leaving the Queue unclaimed. The runner never drops `startImageMediaId` or silently falls back to text-only generation.
-- `veo_3_1_i2v_lite` remains the verified selectable Storyboard-to-Video path at 8 seconds.
+- `veo_3_1_r2v_lite` remains the verified selectable Storyboard-to-Video path at 8 seconds.

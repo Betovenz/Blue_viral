@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,7 +25,7 @@ test("writes one atomic log per validated final and resolves the current Bridge 
   fs.writeFileSync(localFile, Buffer.from("video"));
   const record = recordFinalVideoLog(mediaDir, {
     localFile, queueItemId: "que_abc", projectId: "prj_abc", projectTitle: "Project A",
-    provider: "google-flow", durationSeconds: 8, sceneCount: 1, videoModel: "veo_3_1_i2v_lite",
+    provider: "google-flow", durationSeconds: 8, sceneCount: 1, videoModel: "veo_3_1_r2v_lite",
   });
   assert.equal(fs.readdirSync(path.join(mediaDir, FINAL_VIDEO_LOG_DIRNAME)).length, 1);
   const rows = listFinalVideoLogs(mediaDir, "http://127.0.0.1:22229");

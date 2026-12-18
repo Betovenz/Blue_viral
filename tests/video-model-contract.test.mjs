@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import {
@@ -10,11 +10,11 @@ import {
 import { assertFlowImageModel, FLOW_IMAGE_CREDIT_COST, FLOW_IMAGE_MODEL } from "../lib/pipeline/flow-image-model.js";
 
 test("all Google Flow Character and Storyboard images are free NARWHAL generations", () => {
-  assert.equal(FLOW_IMAGE_MODEL, "NARWHAL");
+  assert.equal(FLOW_IMAGE_MODEL, "BELUGA");
   assert.equal(FLOW_IMAGE_CREDIT_COST, 0);
-  assert.equal(assertFlowImageModel(), "NARWHAL");
-  assert.equal(assertFlowImageModel("NARWHAL"), "NARWHAL");
-  assert.throws(() => assertFlowImageModel("IMAGEN_3"), /requires NARWHAL/);
+  assert.equal(assertFlowImageModel(), "BELUGA");
+  assert.equal(assertFlowImageModel("BELUGA"), "BELUGA");
+  assert.throws(() => assertFlowImageModel("IMAGEN_3"), /requires BELUGA/);
 });
 
 test("new projects default to Abra R2V 10s while missing persisted model migrates as legacy Veo 8s", () => {
@@ -23,7 +23,7 @@ test("new projects default to Abra R2V 10s while missing persisted model migrate
     videoModel: "abra_r2v_10s", durationSeconds: 10,
   });
   assert.deepEqual(resolveVideoConfig({}), {
-    videoModel: "veo_3_1_i2v_lite", durationSeconds: 8,
+    videoModel: "veo_3_1_r2v_lite", durationSeconds: 8,
   });
 });
 
@@ -45,8 +45,8 @@ test("Abra R2V accepts the required Storyboard reference and preserves ten secon
   assert.deepEqual(assertStoryboardVideoCompatibility({ videoModel: "abra_t2v_10s", durationSeconds: 10 }), {
     videoModel: "abra_r2v_10s", durationSeconds: 10,
   });
-  assert.deepEqual(assertStoryboardVideoCompatibility({ videoModel: "veo_3_1_i2v_lite", durationSeconds: 8 }), {
-    videoModel: "veo_3_1_i2v_lite", durationSeconds: 8,
+  assert.deepEqual(assertStoryboardVideoCompatibility({ videoModel: "veo_3_1_r2v_lite", durationSeconds: 8 }), {
+    videoModel: "veo_3_1_r2v_lite", durationSeconds: 8,
   });
 });
 

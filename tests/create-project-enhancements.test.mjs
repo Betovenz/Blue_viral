@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { CINEMATIC_MOODS, buildCentralPromptPreview, buildMoodStoryRequirements, normalizeCinematicMood, normalizeSceneCount, resizeSceneInputs } from "../lib/data/create-project-settings.mjs";
@@ -16,7 +16,7 @@ test("scene count defaults to one, increases with blanks, and derives model dura
   assert.deepEqual(increased.sceneInputs, ["ฉากเปิด", "", ""]);
   assert.equal(increased.requiresConfirmation, false);
   assert.equal(increased.sceneInputs.length * VIDEO_MODEL_DURATIONS.abra_r2v_10s, 30);
-  assert.equal(increased.sceneInputs.length * VIDEO_MODEL_DURATIONS.veo_3_1_i2v_lite, 24);
+  assert.equal(increased.sceneInputs.length * VIDEO_MODEL_DURATIONS.veo_3_1_r2v_lite, 24);
 });
 
 test("decreasing scene count protects non-empty prompts but allows blank truncation", () => {
