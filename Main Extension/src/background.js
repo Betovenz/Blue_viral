@@ -1517,7 +1517,15 @@ async function pollFlowMedia(data) {
     if (!result?.ok) throw new Error(describeFlowRpcFailure(result, rpcid));
     return result.text;
   };
-  const entries = parseMediaPollFrame(extractRpcFrame(await run(FLOW_RPC.MEDIA_POLL, buildMediaPollInner(mediaIds)), FLOW_RPC.MEDIA_POLL));
+  let entries = [];
+  try {
+    entries = parseMediaPollFrame(extractRpcFrame(await run(FLOW_RPC.MEDIA_POLL_V2, [mediaIds, null, null, [1]]), FLOW_RPC.MEDIA_POLL_V2));
+  } catch {
+    entries = [];
+  }
+  if (!entries.length) {
+    entries = parseMediaPollFrame(extractRpcFrame(await run(FLOW_RPC.MEDIA_POLL, buildMediaPollInner(mediaIds)), FLOW_RPC.MEDIA_POLL));
+  }
   const media = [];
   for (const id of mediaIds) {
     let entry = entries.find((candidate) => candidate.mediaId === id) || { mediaId: id, status: "unknown", statusCode: null, url: null, error: null, workflowId: "", projectId: "" };

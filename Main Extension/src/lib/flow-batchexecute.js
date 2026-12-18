@@ -16,7 +16,8 @@
 export const FLOW_RPC = Object.freeze({
   VIDEO_REFERENCE: "MZZa6b",   // reference image(s) -> video (veo_3_1_r2v_*)
   VIDEO_START_IMAGE: "eb1hJf", // start image -> video (veo_3_1_i2v_*)
-  MEDIA_POLL: "jwpduf",        // status of a list of media ids
+  MEDIA_POLL_V2: "iFxMud",     // status of a list of media ids (current Flow UI)
+  MEDIA_POLL: "jwpduf",        // legacy status of a list of media ids
   MEDIA_GET: "as29s",          // one media with its CDN url once finished
   CREDITS: "nzlxg",
 });
@@ -183,10 +184,13 @@ export function parseVideoSubmitFrame(payload) {
   return { mediaId, workflowId, credits, statusCode: entry?.statusCode ?? null, status: entry?.status || "pending" };
 }
 
-// jwpduf: [null, credits?, [<media entry>, ...]]
+// iFxMud: [[<media entry>, ...]]  |  jwpduf: [null, credits?, [<media entry>, ...]]
 export function parseMediaPollFrame(payload) {
-  if (!Array.isArray(payload) || !Array.isArray(payload[2])) return [];
-  return payload[2].map(parseMediaEntry).filter(Boolean);
+  if (!Array.isArray(payload)) return [];
+  const rows = Array.isArray(payload[0]) && Array.isArray(payload[0][0])
+    ? payload[0]
+    : (Array.isArray(payload[2]) ? payload[2] : []);
+  return rows.map(parseMediaEntry).filter(Boolean);
 }
 
 // as29s: the media entry itself.
